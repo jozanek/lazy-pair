@@ -9,6 +9,8 @@ A small personal Nostr relay in Haskell, a lazy language. Your relay, your rules
 
 It runs, but only on your own computer and only in memory: all events are gone when it stops. Done so far: steps 1 to 3 of 7 (the event, the rules, the running relay).
 
+It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limits for strangers.
+
 ## Run
 
 ```sh
@@ -72,12 +74,14 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 cabal test --test-show-details=direct
 ```
 
-You need GHC 9.14.1. `test/signed-events.jsonl` has three signed example events from NIP-59 and NIP-17. For all other tests, `test/People.hs` signs events with three fixed test keys. Only the tests can sign. `test/ServerTests.hs` starts the relay on a free port and uses real connections.
+You need GHC 9.14.1 and cabal. `test/signed-events.jsonl` has three signed example events from NIP-59 and NIP-17. For all other tests, `test/People.hs` signs events with three fixed test keys. Only the tests can sign. `test/ServerTests.hs` starts the relay on a free port and uses real connections.
 
 ## Known difference to other programs
 
 NIP-01 says which seven characters to escape in the text for the event ID. All others stay as they are, and this relay follows that. `nostr-tools` (JavaScript) also escapes the other 27 control characters. An event from such a program with such a character gets the answer `invalid: the event ID is wrong`. These characters are very rare in normal text.
 
-## Sources
+## License and sources
+
+This project has the 0BSD license, see [LICENSE](LICENSE).
 
 `cbits/secp256k1/` is bitcoin-core/secp256k1 0.7.1 (MIT license, see its `COPYING`), copied from bitchat's `localPackages/BitSecp256k1`.

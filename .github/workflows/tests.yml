@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: haskell-actions/setup@v2
+        id: haskell
+        with:
+          ghc-version: "9.14.1"
+      # The packages from Hackage. cabal.project fixes their versions.
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.haskell.outputs.cabal-store }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cabal.project', '*.cabal') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-
+      - run: cabal build all --enable-tests
+      - run: cabal test all --enable-tests --test-show-details=direct

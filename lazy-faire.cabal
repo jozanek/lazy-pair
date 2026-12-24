@@ -2,6 +2,11 @@ cabal-version:      3.0
 name:               lazy-faire
 version:            0.1.0.0
 synopsis:           A small personal Nostr relay
+license:            0BSD AND MIT
+license-files:
+  LICENSE
+  cbits/secp256k1/COPYING
+
 build-type:         Simple
 extra-doc-files:    README.md
 extra-source-files:
