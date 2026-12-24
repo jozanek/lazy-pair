@@ -3,7 +3,7 @@ module ServerTests (serverTests) where
 
 import Check
 import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
-import Control.Exception (bracket, try)
+import Control.Exception (Handler (..), IOException, bracket, catches)
 import Control.Monad (forM_, replicateM, replicateM_)
 import Data.Aeson
 import Data.Aeson.Types (Pair)
@@ -184,11 +184,11 @@ limitsSize :: IO [Test]
 limitsSize = withRelay $ \port -> do
   let big size = event alice 1 1000 [] (T.replicate size "a")
   fits <- client port $ \c -> publish c (big 500000) >> hear c
-  tooBig <- client port $ \c -> try (publish c (big 550000) >> WS.receiveData c) :: IO (Either WS.ConnectionException Lazy.ByteString)
+  tooBig <- client port $ \c -> unlessEnded (publish c (big 550000) >> hear c)
   after <- client port nextIsMarker
   pure
     [ equal "an event of 500 KB is accepted" (start fits !! 2) "true"
-    , check "an event of 550 KB ends the connection" (either (const True) (const False) tooBig)
+    , check "an event of 550 KB ends the connection" (isNothing tooBig)
     , check "the relay still works for others" after
     ]
 
@@ -230,8 +230,8 @@ endsSlowConnection = withRelay $ \port -> client port $ \slow -> do
   where
     count = 2500
     countUntilClosed c n = do
-      result <- try (WS.receiveData c) :: IO (Either WS.ConnectionException Lazy.ByteString)
-      either (const (pure n)) (const (countUntilClosed c (n + 1))) result
+      message <- unlessEnded (WS.receiveData c :: IO Lazy.ByteString)
+      maybe (pure n) (const (countUntilClosed c (n + 1))) message
 
 -- | Four clients write while twelve others arrive. Each reader must get each event exactly once,
 -- no matter if the event was already stored or came live.
@@ -327,6 +327,15 @@ hear :: WS.Connection -> IO Value
 hear c = do
   message <- timeout 5000000 (WS.receiveData c)
   pure (if isNothing message then "no message came" else maybe "not JSON" id (message >>= decode))
+
+-- | 'Nothing' if the relay has ended the connection. A client that reads gets a 'WS.ConnectionException'.
+-- A client that is still writing gets an 'IOException', for example "Broken pipe".
+unlessEnded :: IO a -> IO (Maybe a)
+unlessEnded action =
+  (Just <$> action)
+    `catches` [ Handler (\(_ :: WS.ConnectionException) -> pure Nothing)
+              , Handler (\(_ :: IOException) -> pure Nothing)
+              ]
 
 -- | Asks for nothing and looks at the next message. If it is the answer to this request,
 -- the relay had nothing else to send. So a test does not have to wait to see that nothing comes.
