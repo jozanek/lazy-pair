@@ -10,7 +10,6 @@ import Network.Socket qualified as Socket
 import Network.WebSockets qualified as WS
 import Nostr.Message (writeMessage)
 import Relay.Hub
-import System.IO (hPutStrLn, stderr)
 
 -- | Accepts connections until the program stops.
 --
@@ -57,6 +56,3 @@ reportUnexpected problem
   | Just (_ :: WS.HandshakeException) <- fromException problem = pure ()
   | Just (_ :: IOException) <- fromException problem = pure ()
   | otherwise = report problem
-
-report :: Exception e => e -> IO ()
-report = hPutStrLn stderr . ("Problem: " ++) . displayException
