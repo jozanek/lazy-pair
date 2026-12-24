@@ -1,0 +1,6 @@
+packages: .
+
+with-compiler: ghc-9.14.1
+
+-- Fixes the package versions. A later date can bring newer versions.
+index-state: 2026-12-10T12:00:00Z
