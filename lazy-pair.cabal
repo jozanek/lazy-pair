@@ -1,5 +1,5 @@
 cabal-version:      3.0
-name:               lazy-faire
+name:               lazy-pair
 version:            0.1.0.0
 synopsis:           A small personal Nostr relay
 license:            0BSD AND MIT
@@ -48,12 +48,12 @@ library
     -O2 -DECMULT_WINDOW_SIZE=8 -DCOMB_BLOCKS=2 -DCOMB_TEETH=5
     -DENABLE_MODULE_EXTRAKEYS -DENABLE_MODULE_SCHNORRSIG -DENABLE_MODULE_ECDH
 
-executable lazy-faire
+executable lazy-pair
   import:         shared
   hs-source-dirs: app
   main-is:        Main.hs
   ghc-options:    -threaded
-  build-depends:  base, network, lazy-faire, text, websockets
+  build-depends:  base, network, lazy-pair, text, websockets
 
 test-suite tests
   import:         shared
@@ -72,4 +72,4 @@ test-suite tests
   -- Four cores, so that clients really meet each other.
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N4
   build-depends:
-    aeson, async, base, bytestring, containers, network, lazy-faire, text, time, websockets
+    aeson, async, base, bytestring, containers, network, lazy-pair, text, time, websockets

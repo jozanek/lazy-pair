@@ -23,7 +23,7 @@ main = do
   case args of
     [key] -> withKey key (`run` 8080)
     [key, port] | Just number <- readMaybe port, number > 0, number < 65536 -> withKey key (`run` number)
-    _ -> die "Usage: lazy-faire OWNER_KEY [PORT]\n\nOWNER_KEY is your public key, 64 hex characters. PORT is 8080 if you leave it out."
+    _ -> die "Usage: lazy-pair OWNER_KEY [PORT]\n\nOWNER_KEY is your public key, 64 hex characters. PORT is 8080 if you leave it out."
 
 withKey :: String -> (PubKey -> IO ()) -> IO ()
 withKey key continue = case readPubKey (T.pack key) of

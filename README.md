@@ -1,8 +1,10 @@
-# lazy-faire
+# lazy-pair
 
 > *Laissez faire, laissez passer.*
 
-A small personal Nostr relay in Haskell, a lazy language. Your relay, your rules:
+A small personal Nostr relay in Haskell. The name sounds like *laissez-faire* and joins two ideas: the lazy pair of Haskell and the key pair of Nostr.
+
+Your relay, your rules:
 
 - **Let do:** you write what you want.
 - **Let pass:** other people can send you replies and direct messages.
@@ -14,7 +16,7 @@ It is a hobby project to learn Nostr. Do not put it on the internet yet: it has 
 ## Run
 
 ```sh
-cabal run exe:lazy-faire -- OWNER_KEY [PORT]
+cabal run exe:lazy-pair -- OWNER_KEY [PORT]
 ```
 
 `OWNER_KEY` is your public key, 64 hex characters. `PORT` is 8080 if you leave it out. The relay listens only on `127.0.0.1`, so other computers cannot connect.
@@ -24,7 +26,7 @@ cabal run exe:lazy-faire -- OWNER_KEY [PORT]
 You need [nak](https://github.com/fiatjaf/nak). These commands use two well-known test keys: `01` is the owner, `02` is a stranger. Never use them for real events.
 
 ```sh
-cabal run exe:lazy-faire -- 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+cabal run exe:lazy-pair -- 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
 ```
 
 In a second terminal, wait for events:
