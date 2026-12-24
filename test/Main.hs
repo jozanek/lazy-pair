@@ -1,16 +1,23 @@
 module Main (main) where
 
+import AccessTests (accessTests)
 import Check
 import Data.Aeson (eitherDecodeStrict)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import EventTests (eventTests, exampleTests)
+import FilterTests (filterTests)
 import Nostr.Signature (selfTest)
+import StoreTests (storeTests)
 
 main :: IO ()
 main = do
   selfTest
   text <- B.readFile "test/signed-events.jsonl"
   -- One seal (NIP-59) and two envelopes (NIP-17).
-  examples <- either fail pure (traverse eitherDecodeStrict (B8.lines text))
-  runTests (map exampleTests examples ++ [eventTests])
+  examples@[_, envelope, _] <- either fail pure (traverse eitherDecodeStrict (B8.lines text))
+  runTests $
+    map exampleTests examples
+      ++ [eventTests, filterTests]
+      ++ storeTests
+      ++ accessTests envelope

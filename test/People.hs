@@ -1,4 +1,4 @@
--- | Three people with fixed test keys, and the events that they sign.
+-- | Three people with fixed test keys, the events that they sign, and what they ask for.
 -- Only the tests can sign. The relay never needs a secret key.
 module People
   ( Person
@@ -12,8 +12,11 @@ module People
   , event
   , to
   , deletes
+  , wants
   ) where
 
+import Data.Aeson (Result (..), fromJSON, object)
+import Data.Aeson.Types (Pair)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Internal (unsafeCreate)
@@ -25,6 +28,7 @@ import Foreign.C (CInt (..), CUInt (..))
 import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Nostr.Event
+import Nostr.Filter
 import Nostr.Hex (toHex)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -102,3 +106,9 @@ to person = ["p", keyText person]
 -- | The tag that asks for the deletion of an event.
 deletes :: Event -> [Text]
 deletes target = ["e", idText target]
+
+-- | The filter with these JSON fields.
+wants :: [Pair] -> Filter
+wants fields = case fromJSON (object fields) of
+  Success wanted -> wanted
+  Error problem -> error problem

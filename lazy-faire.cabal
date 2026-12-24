@@ -23,10 +23,13 @@ library
   hs-source-dirs:  src
   exposed-modules:
     Nostr.Event
+    Nostr.Filter
     Nostr.Hex
     Nostr.Signature
+    Relay.Access
+    Relay.Store
   build-depends:
-    aeson, base, bytestring, cryptohash-sha256, text
+    aeson, base, bytestring, containers, cryptohash-sha256, text
   include-dirs:    cbits/secp256k1 cbits/secp256k1/include
   c-sources:
     cbits/secp256k1/secp256k1_wrapper.c
@@ -43,8 +46,11 @@ test-suite tests
   hs-source-dirs: test
   main-is:        Main.hs
   other-modules:
+    AccessTests
     Check
     EventTests
+    FilterTests
     People
+    StoreTests
   build-depends:
-    aeson, base, bytestring, lazy-faire, text
+    aeson, base, bytestring, containers, lazy-faire, text

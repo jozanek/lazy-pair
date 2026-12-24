@@ -1,0 +1,110 @@
+-- | Who may write to this relay, and who may read from it.
+module Relay.Access
+  ( Config (..)
+  , File (..)
+  , Decision (..)
+  , accept
+  , canRead
+  , refuseRequest
+  ) where
+
+import Control.Monad (when)
+import Data.Bifunctor (first)
+import Data.Int (Int64)
+import Data.Maybe (mapMaybe)
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Nostr.Event
+import Nostr.Filter
+import Nostr.Hex (toHex)
+import Relay.Store
+
+newtype Config = Config
+  { owner :: PubKey -- the one person who may write everything
+  }
+
+-- | The owner's events and the events from others are in two files.
+data File = Mine | Inbox
+  deriving (Eq, Show)
+
+-- | What the relay does with a new event. The text is for the client.
+data Decision
+  = SaveTo File -- store it, and send it to live readers
+  | ForwardOnly -- send it to live readers, but do not store it
+  | Skip Text -- there is nothing to do, and the answer is still "accepted"
+  | Refuse Text
+  deriving (Eq, Show)
+
+-- | @accept config logins now store event@. The logins are the keys that this client has proved
+-- (NIP-42). The checks go from cheap to expensive, so the signature comes last.
+accept :: Config -> Set PubKey -> Int64 -> Store -> Event -> Decision
+accept config logins now store event = either id id $ do
+  file <- chooseFile config store event
+  when (event.kind == loginKind) $
+    Left (Refuse "invalid: send a login event with AUTH")
+  when (isProtected && Set.notMember event.author logins) $
+    Left (Refuse "auth-required: only its author may publish this event")
+  when (event.createdAt > now + 15 * 60) $
+    Left (Refuse "invalid: the time of this event is too far in the future")
+  case obstacle event store of
+    Just AlreadyStored -> Left (Skip "duplicate: this event is already stored")
+    Just Deleted -> Left (Refuse "blocked: this event was deleted")
+    Just Outdated -> Left (Refuse "blocked: a newer version is already stored")
+    Nothing -> pure ()
+  first Refuse (checkEvent event)
+  pure (if kindClass event.kind == Ephemeral then ForwardOnly else SaveTo file)
+  where
+    -- NIP-70: nobody else may copy an event with the tag ["-"] to a relay.
+    isProtected = any ((== ["-"]) . take 1) event.tags
+
+chooseFile :: Config -> Store -> Event -> Either Decision File
+chooseFile config store event
+  | event.author == config.owner = Right Mine
+  | event.kind == 5 && deletesOwnEvent = Right Inbox
+  | event.kind `elem` inboxKinds && isForOwner = Right Inbox
+  | otherwise = Left (Refuse "blocked: this relay takes only replies and messages to its owner")
+  where
+    PubKey ownerKey = config.owner
+    isForOwner =
+      toHex ownerKey `elem` tagValues "p" event
+        -- A comment names the author of the first post in a "P" tag (NIP-22).
+        || event.kind == 1111 && toHex ownerKey `elem` tagValues "P" event
+    deletesOwnEvent =
+      any ((== event.author) . (.author)) $
+        mapMaybe (\target -> readEventId target >>= (`find` store)) (tagValues "e" event)
+
+-- | What other people may send to the owner. Follow lists (kind 3) are not here on purpose:
+-- they also name the owner in a @p@ tag, and each follower would store one.
+inboxKinds :: [Int]
+inboxKinds =
+  [ 1 -- notes and replies
+  , 6 -- reposts of a note
+  , 7 -- reactions
+  , 16 -- reposts of something else
+  , envelopeKind
+  , 1111 -- comments
+  , 9735 -- receipts for zaps (payments)
+  ]
+
+-- | The envelope of a direct message (NIP-59).
+envelopeKind :: Int
+envelopeKind = 1059
+
+-- | A client proves its key with this kind (NIP-42). No other client may ever see it.
+loginKind :: Int
+loginKind = 22242
+
+-- | Everyone may read everything, except the envelopes. Use this for stored and for live events.
+canRead :: Config -> Set PubKey -> Event -> Bool
+canRead config logins event = event.kind /= envelopeKind || Set.member config.owner logins
+
+-- | A request that asks only for envelopes gets this answer when the owner is not logged in.
+-- Any other request gets its events without the envelopes.
+refuseRequest :: Config -> Set PubKey -> [Filter] -> Maybe Text
+refuseRequest config logins filters
+  | Set.member config.owner logins || null filters || not (all onlyEnvelopes filters) = Nothing
+  | Set.null logins = Just "auth-required: only the owner can read direct messages"
+  | otherwise = Just "restricted: only the owner can read direct messages"
+  where
+    onlyEnvelopes wanted = wanted.kinds == Just (Set.singleton envelopeKind)

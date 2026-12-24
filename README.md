@@ -7,15 +7,20 @@ A small personal Nostr relay in Haskell, a lazy language. Your relay, your rules
 - **Let do:** you write what you want.
 - **Let pass:** other people can send you replies and direct messages.
 
-It does not run yet. Done so far: step 1 of 7 (the event).
+It does not run yet: there is no network and no file. Done so far: steps 1 and 2 of 7 (the event, the rules).
 
 ## Code
 
 | Module | What it does |
 | --- | --- |
 | `Nostr.Event` | The event: JSON, ID, check, kinds, tags |
+| `Nostr.Filter` | The filter: which events a client asks for |
 | `Nostr.Signature` | The signature check, done by the C library libsecp256k1 |
 | `Nostr.Hex` | Lowercase hex text |
+| `Relay.Store` | All events in memory: search, newer versions, deletions |
+| `Relay.Access` | Who may write, and who may read |
+
+All rules are pure functions.
 
 ## Test
 
