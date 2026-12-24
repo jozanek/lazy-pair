@@ -1,0 +1,151 @@
+-- | The running relay without its network: the store, the clients, and what each client asked for.
+module Relay.Hub
+  ( Relay
+  , newRelay
+  , Client
+  , connect
+  , disconnect
+  , receive
+  , nextMessages
+  , waitUntilTooSlow
+  ) where
+
+import Control.Concurrent.MVar
+import Control.Concurrent.STM
+import Control.Exception (evaluate)
+import Control.Monad (unless)
+import Data.ByteString (ByteString)
+import Data.Foldable (for_)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Unique (Unique, newUnique)
+import Nostr.Event
+import Nostr.Filter
+import Nostr.Message
+import Relay.Access
+import Relay.Store
+
+data Relay = Relay
+  { config :: !Config
+  , store :: !(TVar Store)
+  , clients :: !(TVar (Map Unique Client))
+  , writing :: !(MVar ()) -- held by the one client that publishes at this moment
+  }
+
+data Client = Client
+  { name :: !Unique
+  , logins :: !(TVar (Set PubKey)) -- always empty until the relay knows AUTH
+  , subscriptions :: !(TVar (Map SubId [Filter]))
+  , outgoing :: !(TBQueue [RelayMessage]) -- everything that the relay sends to this client
+  , tooSlow :: !(TVar Bool)
+  }
+
+-- | A client can have this many subscriptions, and this many filters in each.
+maxSubscriptions, maxFilters :: Int
+maxSubscriptions = 200
+maxFilters = 100
+
+-- | One filter returns at most this many stored events. A client asks for older ones with @until@.
+maxStored :: Int
+maxStored = 500
+
+newRelay :: Config -> IO Relay
+newRelay config = Relay config <$> newTVarIO emptyStore <*> newTVarIO Map.empty <*> newMVar ()
+
+connect :: Relay -> IO Client
+connect relay = do
+  name <- newUnique
+  client <- Client name <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTBQueueIO 1000 <*> newTVarIO False
+  atomically (modifyTVar' relay.clients (Map.insert name client))
+  pure client
+
+disconnect :: Relay -> Client -> IO ()
+disconnect relay client = atomically (modifyTVar' relay.clients (Map.delete client.name))
+
+-- | Waits for the next messages to this client.
+nextMessages :: Client -> IO [RelayMessage]
+nextMessages client = atomically (readTBQueue client.outgoing)
+
+-- | Returns when the client did not read its messages for so long that its queue is full.
+waitUntilTooSlow :: Client -> IO ()
+waitUntilTooSlow client = atomically (readTVar client.tooSlow >>= check)
+
+-- | Handles one message from a client.
+receive :: Relay -> Client -> ByteString -> IO ()
+receive relay client bytes = case readMessage bytes of
+  Right (Publish event) -> publish relay event client >>= atomically . send client . pure
+  Right (Subscribe subId filters) -> atomically (subscribe relay client subId filters)
+  Right (Unsubscribe subId) -> atomically (unsubscribe client subId)
+  Left (Closed subId reason) -> atomically (endSubscription client subId reason)
+  Left answer -> atomically (send client [answer])
+
+-- | Decides, stores and sends to the live readers. Only one client at a time can do this,
+-- because the decision must fit the store that the event goes to.
+publish :: Relay -> Event -> Client -> IO RelayMessage
+publish relay event client = withMVar relay.writing $ \_ -> do
+  now <- floor <$> getPOSIXTime
+  loggedIn <- readTVarIO client.logins
+  current <- readTVarIO relay.store
+  decision <- evaluate (accept relay.config loggedIn now current event)
+  case decision of
+    SaveTo _ -> do
+      atomically $ do
+        writeTVar relay.store $! save event current
+        sendToReaders relay event
+      pure (Answer event.eventId True "")
+    ForwardOnly -> do
+      atomically (sendToReaders relay event)
+      pure (Answer event.eventId True "")
+    Skip reason -> pure (Answer event.eventId True reason)
+    Refuse reason -> pure (Answer event.eventId False reason)
+
+-- | Sends a new event to each client that asked for it and may see it. This never waits:
+-- a client with a full queue is marked, and its connection ends.
+sendToReaders :: Relay -> Event -> STM ()
+sendToReaders relay event = do
+  everyone <- readTVar relay.clients
+  for_ everyone $ \client -> do
+    loggedIn <- readTVar client.logins
+    active <- readTVar client.subscriptions
+    let messages = [Found subId event | (subId, filters) <- Map.toList active, any (`matches` event) filters]
+    unless (null messages || not (canRead relay.config loggedIn event)) $ do
+      full <- isFullTBQueue client.outgoing
+      if full then writeTVar client.tooSlow True else send client messages
+
+-- | The search and the new subscription are one step. So the client misses no event,
+-- and it gets none twice. A second request with the same ID replaces the first one.
+subscribe :: Relay -> Client -> SubId -> [Filter] -> STM ()
+subscribe relay client subId filters = do
+  loggedIn <- readTVar client.logins
+  active <- readTVar client.subscriptions
+  current <- readTVar relay.store
+  case refusal loggedIn active of
+    Just reason -> endSubscription client subId reason
+    Nothing -> do
+      writeTVar client.subscriptions $! Map.insert subId filters active
+      let stored = query (canRead relay.config loggedIn) (map withMaxStored filters) current
+      send client (map (Found subId) stored ++ [EndOfStored subId])
+  where
+    withMaxStored wanted = wanted {limit = Just (maybe maxStored (min maxStored) wanted.limit)}
+    refusal :: Set PubKey -> Map SubId [Filter] -> Maybe Text
+    refusal loggedIn active
+      | length filters > maxFilters = Just "error: this request has too many filters"
+      | Map.size (Map.delete subId active) >= maxSubscriptions = Just "error: you have too many subscriptions"
+      | otherwise = refuseRequest relay.config loggedIn filters
+
+unsubscribe :: Client -> SubId -> STM ()
+unsubscribe client subId = modifyTVar' client.subscriptions (Map.delete subId)
+
+-- | After @CLOSED@, an older subscription with this ID must not send events either.
+endSubscription :: Client -> SubId -> Text -> STM ()
+endSubscription client subId reason = do
+  unsubscribe client subId
+  send client [Closed subId reason]
+
+-- | Waits while the queue is full. Only use it for the client that is served here.
+send :: Client -> [RelayMessage] -> STM ()
+send client messages = unless (null messages) (writeTBQueue client.outgoing messages)

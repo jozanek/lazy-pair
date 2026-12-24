@@ -1,0 +1,362 @@
+-- | Starts the relay on a free port and talks to it over real connections.
+module ServerTests (serverTests) where
+
+import Check
+import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
+import Control.Exception (bracket, try)
+import Control.Monad (forM_, replicateM, replicateM_)
+import Data.Aeson
+import Data.Aeson.Types (Pair)
+import Data.ByteString.Lazy qualified as Lazy
+import Data.List (sort)
+import Data.Maybe (isJust, isNothing)
+import Data.Text (Text)
+import Data.Text qualified as T
+import Network.Socket qualified as Socket
+import Network.WebSockets qualified as WS
+import Nostr.Event
+import People
+import Relay.Access
+import Relay.Hub
+import Relay.Server
+import System.Timeout (timeout)
+
+-- | Alice owns the relay.
+serverTests :: IO [(String, [Test])]
+serverTests =
+  mapConcurrently
+    id
+    [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed]
+    , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
+    , group "Limits" [limitsStored, limitsRequests, limitsSize, marksSlowClient, endsSlowConnection]
+    , group "Many clients at once" [losesNothing, publishesInTurn]
+    ]
+  where
+    -- Each scenario has its own relay, so they can all run at the same time.
+    group title scenarios = (,) title . concat <$> mapConcurrently id scenarios
+
+-- * The scenarios
+
+seesLive :: IO [Test]
+seesLive = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [[]]
+  before <- hear reader
+  publish writer note
+  answer <- hear writer
+  live <- hear reader
+  pure
+    [ equal "an empty relay sends only EOSE" before (eose "a")
+    , equal "the writer gets OK" answer (ok note True "")
+    , equal "another client sees the event live" live (found "a" note)
+    ]
+
+seesStored :: IO [Test]
+seesStored = withRelay $ \port -> do
+  _ <- client port $ \writer -> publish writer note >> hear writer >> publish writer note2 >> hear writer
+  heard <- client port $ \reader -> request reader "a" [[]] >> replicateM 3 (hear reader)
+  pure [equal "a later client gets the stored events, then EOSE" heard [found "a" note2, found "a" note, eose "a"]]
+
+stopsAfterClose :: IO [Test]
+stopsAfterClose = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [[]]
+  _ <- hear reader
+  say reader ["CLOSE", "a"]
+  -- The answer to this request says that the relay has read the CLOSE.
+  _ <- nextIsMarker reader
+  publish writer note
+  _ <- hear writer
+  silent <- nextIsMarker reader
+  pure [check "no event after CLOSE" silent]
+
+replacesRequest :: IO [Test]
+replacesRequest = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [["kinds" .= [int 1]]]
+  request reader "a" [["kinds" .= [int 7]]]
+  _ <- replicateM 2 (hear reader)
+  publish writer note
+  _ <- hear writer
+  silent <- nextIsMarker reader
+  pure [check "a new request with the same ID replaces the old one" silent]
+
+twoSubscriptions :: IO [Test]
+twoSubscriptions = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [[], ["kinds" .= [int 1]]]
+  request reader "b" [["limit" .= int 0]]
+  _ <- replicateM 2 (hear reader)
+  publish writer note
+  heard <- replicateM 2 (hear reader)
+  silent <- nextIsMarker reader
+  pure
+    [ equal "each subscription gets the event once" heard [found "a" note, found "b" note]
+    , check "two filters in one subscription do not send it twice" silent
+    ]
+
+endsAfterClosed :: IO [Test]
+endsAfterClosed = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [[]]
+  _ <- hear reader
+  request reader "a" [["search" .= T.pack "cats"]]
+  answer <- hear reader
+  publish writer note
+  _ <- hear writer
+  silent <- nextIsMarker reader
+  pure
+    [ equal "a wrong filter gets CLOSED" (start answer) ["CLOSED", "a", "invalid"]
+    , check "after CLOSED, the old subscription with this ID sends nothing" silent
+    ]
+
+answersEvents :: IO [Test]
+answersEvents = withRelay $ \port -> client port $ \writer -> do
+  let answerTo e = publish writer e >> hear writer
+  _ <- answerTo note
+  again <- answerTo note
+  changed <- answerTo note2 {content = "changed"}
+  stranger <- answerTo (event bob 1 1000 [] "spam")
+  reply <- answerTo (event bob 1 1000 [to alice] "reply")
+  say writer ["EVENT", object ["id" .= note.eventId]]
+  broken <- hear writer
+  pure
+    [ equal "a second copy is accepted as a duplicate" (start again) ["OK", idText note, "true", "duplicate"]
+    , equal "a changed event is refused" (start changed) ["OK", idText note2, "false", "invalid"]
+    , equal "a note from somebody else is refused" (last (start stranger)) "blocked"
+    , equal "a reply to the owner is accepted" (start reply !! 2) "true"
+    , equal "an event with missing parts gets an answer" (start broken) ["OK", idText note, "false", "invalid"]
+    ]
+
+hidesEnvelopes :: IO [Test]
+hidesEnvelopes = withRelay $ \port -> client port $ \reader -> client port $ \writer -> do
+  request reader "a" [[]]
+  _ <- hear reader
+  publish writer (event bob 1059 1000 [to alice] "secret")
+  answer <- hear writer
+  notLive <- nextIsMarker reader
+  request reader "b" [["#p" .= [keyText alice]]]
+  stored <- hear reader
+  request reader "c" [["kinds" .= [int 1059]]]
+  refused <- hear reader
+  pure
+    [ equal "an envelope for the owner is accepted" (start answer !! 2) "true"
+    , check "nobody sees it live" notLive
+    , equal "nobody finds it" stored (eose "b")
+    , equal "a request for envelopes gets CLOSED" (start refused) ["CLOSED", "c", "auth-required"]
+    ]
+
+survivesBadMessages :: IO [Test]
+survivesBadMessages = withRelay $ \port -> do
+  answers <- client port $ \c -> do
+    WS.sendTextData c (T.pack "hello")
+    first <- hear c
+    WS.sendBinaryData c (Lazy.pack [0, 255])
+    second <- hear c
+    working <- nextIsMarker c
+    pure [equal "wrong messages get a NOTICE" (map (take 1 . start) [first, second]) [["NOTICE"], ["NOTICE"]], check "the connection still works" working]
+  -- This client connects and leaves at once, without a WebSocket message.
+  _ <- bracket (tcp port) Socket.close (const (pure ()))
+  after <- client port nextIsMarker
+  pure (answers ++ [check "the relay still works after a client left early" after])
+
+limitsStored :: IO [Test]
+limitsStored = withRelay $ \port -> client port $ \c -> do
+  forM_ (notes 501) (publish c)
+  replicateM_ 501 (hear c)
+  request c "a" [["limit" .= int 1000]]
+  heard <- replicateM 501 (hear c)
+  pure [equal "one filter returns at most 500 stored events" (map (take 1 . start) heard) (replicate 500 ["EVENT"] ++ [["EOSE"]])]
+
+limitsRequests :: IO [Test]
+limitsRequests = withRelay $ \port -> client port $ \c -> do
+  forM_ [1 .. 200 :: Int] $ \n -> request c (T.pack (show n)) [[]]
+  answers <- replicateM 200 (hear c)
+  request c "201" [[]]
+  tooMany <- hear c
+  request c "200" [[]]
+  replaced <- hear c
+  request c "1" (replicate 101 [])
+  tooLong <- hear c
+  pure
+    [ equal "200 subscriptions are fine" (map (take 1 . start) answers) (replicate 200 ["EOSE"])
+    , equal "one more gets CLOSED" (start tooMany) ["CLOSED", "201", "error"]
+    , equal "but a client can replace one" replaced (eose "200")
+    , equal "101 filters get CLOSED" (start tooLong) ["CLOSED", "1", "error"]
+    ]
+
+limitsSize :: IO [Test]
+limitsSize = withRelay $ \port -> do
+  let big size = event alice 1 1000 [] (T.replicate size "a")
+  fits <- client port $ \c -> publish c (big 500000) >> hear c
+  tooBig <- client port $ \c -> try (publish c (big 550000) >> WS.receiveData c) :: IO (Either WS.ConnectionException Lazy.ByteString)
+  after <- client port nextIsMarker
+  pure
+    [ equal "an event of 500 KB is accepted" (start fits !! 2) "true"
+    , check "an event of 550 KB ends the connection" (either (const True) (const False) tooBig)
+    , check "the relay still works for others" after
+    ]
+
+-- | Without a network, to see exactly when it happens.
+marksSlowClient :: IO [Test]
+marksSlowClient = do
+  relay <- newRelay (Config {owner = key alice})
+  [writer, good, slow] <- replicateM 3 (connect relay)
+  forM_ [good, slow] $ \c -> receive relay c "[\"REQ\",\"a\",{}]"
+  let publishAndRead e = do
+        receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON e]))
+        mapM_ nextMessages [writer, good]
+      isMarkedWithin time c = isJust <$> timeout time (waitUntilTooSlow c)
+  -- One place in the queue holds EOSE, so 999 events fit.
+  mapM_ publishAndRead (take 999 (notes 1000))
+  tooEarly <- isMarkedWithin 50000 slow
+  mapM_ publishAndRead (drop 999 (notes 1000))
+  marked <- isMarkedWithin 5000000 slow
+  goodIsMarked <- isMarkedWithin 50000 good
+  pure
+    [ check "a client with a full queue is not marked yet" (not tooEarly)
+    , check "it is marked when one more event comes" marked
+    , check "a client that reads is not marked" (not goodIsMarked)
+    ]
+
+-- | The computer itself holds some megabytes for a slow connection, so this needs many big events.
+-- They are short-lived events, so the relay does not store them.
+endsSlowConnection :: IO [Test]
+endsSlowConnection = withRelay $ \port -> client port $ \slow -> do
+  request slow "a" [[]]
+  _ <- hear slow
+  let big = event alice 20001 1000 [] (T.replicate 20000 "a")
+  accepted <- client port $ \writer -> replicateM count (publish writer big >> hear writer)
+  heard <- timeout 10000000 (countUntilClosed slow (0 :: Int))
+  pure
+    [ equal "a slow client does not disturb the writer" (length (filter (== ok big True "") accepted)) count
+    , check "the relay ends the slow connection" (maybe False (< count) heard)
+    ]
+  where
+    count = 2500
+    countUntilClosed c n = do
+      result <- try (WS.receiveData c) :: IO (Either WS.ConnectionException Lazy.ByteString)
+      either (const (pure n)) (const (countUntilClosed c (n + 1))) result
+
+-- | Four clients write while twelve others arrive. Each reader must get each event exactly once,
+-- no matter if the event was already stored or came live.
+losesNothing :: IO [Test]
+losesNothing = withRelay $ \port -> do
+  results <- forConcurrently [1 .. 16 :: Int] $ \n ->
+    client port $ \c ->
+      if n <= 4
+        then [] <$ forM_ [e | (i, e) <- zip [0 ..] events, i `mod` 4 == n - 1] (\e -> publish c e >> hear c)
+        else do
+          -- The readers start at different moments.
+          replicateM_ (n * 5) (nextIsMarker c)
+          request c "a" [[]]
+          pure <$> collect c (length events)
+  let readers = concat results
+  pure
+    [ equal "twelve readers got an answer" (length readers) 12
+    , check "each reader got each event exactly once" (all ((== sort (map idText events)) . sort . fst) readers)
+    , check "some events were stored and some came live" (any ((`notElem` [0, length events]) . snd) readers)
+    ]
+  where
+    events = notes 400
+    -- The IDs in the order of arrival, and how many of them came before EOSE.
+    collect c = go [] 0
+      where
+        go ids stored 0 = pure (ids, stored)
+        go ids stored missing = do
+          message <- hear c
+          case start message of
+            ["EOSE", _] -> go ids (length ids) missing
+            "EVENT" : _ : eventId : _ -> go (eventId : ids) stored (missing - 1 :: Int)
+            other -> go (T.concat other : ids) stored 0
+
+-- | Four clients send the same events at the same time. Each event must be new only once.
+publishesInTurn :: IO [Test]
+publishesInTurn = withRelay $ \port -> client port $ \reader -> do
+  request reader "live" [["limit" .= int 0]]
+  _ <- hear reader
+  answers <- forConcurrently [1 .. 4 :: Int] $ \_ ->
+    client port $ \c -> mapM_ (publish c) events >> mapM (const (hear c)) events
+  live <- mapM (const (hear reader)) events
+  onlyOnce <- nextIsMarker reader
+  request reader "all" [[]]
+  stored <- replicateM (length events + 1) (hear reader)
+  pure
+    [ equal "each event is new for exactly one client" (length (filter ((== Just "") . lastText) (concat answers))) (length events)
+    , check "all other copies are duplicates" (all ((`elem` ["", "duplicate"]) . last . start) (concat answers))
+    , equal "a reader gets each event live once" (sort (map (!! 2) (map start live)), onlyOnce) (sort (map idText events), True)
+    , equal "no event is missing in the store" (map (take 1 . start) stored) (map (const ["EVENT"]) events ++ [["EOSE"]])
+    ]
+  where
+    events = notes 400
+    lastText message = case fromJSON message of
+      Success parts | String text <- last parts -> Just text
+      _ -> Nothing
+
+-- * Helpers
+
+note, note2 :: Event
+note = event alice 1 1000 [] "note"
+note2 = event alice 1 2000 [] "note 2"
+
+notes :: Int -> [Event]
+notes count = [event alice 1 (fromIntegral n) [] (T.pack (show n)) | n <- [1 .. count]]
+
+withRelay :: (Int -> IO a) -> IO a
+withRelay use = do
+  relay <- newRelay (Config {owner = key alice})
+  bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close $ \listening -> do
+    port <- Socket.socketPort listening
+    withAsync (serve relay listening) $ \_ -> use (fromIntegral port)
+
+client :: Int -> (WS.Connection -> IO a) -> IO a
+client port = WS.runClient "127.0.0.1" port "/"
+
+tcp :: Int -> IO Socket.Socket
+tcp port = do
+  socket <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
+  Socket.connect socket (Socket.SockAddrInet (fromIntegral port) (Socket.tupleToHostAddress (127, 0, 0, 1)))
+  pure socket
+
+say :: WS.Connection -> [Value] -> IO ()
+say c = WS.sendTextData c . encode
+
+publish :: WS.Connection -> Event -> IO ()
+publish c e = say c ["EVENT", toJSON e]
+
+request :: WS.Connection -> Text -> [[Pair]] -> IO ()
+request c subId filters = say c (["REQ", String subId] ++ map object filters)
+
+-- | The next message. It never waits for more than five seconds.
+hear :: WS.Connection -> IO Value
+hear c = do
+  message <- timeout 5000000 (WS.receiveData c)
+  pure (if isNothing message then "no message came" else maybe "not JSON" id (message >>= decode))
+
+-- | Asks for nothing and looks at the next message. If it is the answer to this request,
+-- the relay had nothing else to send. So a test does not have to wait to see that nothing comes.
+nextIsMarker :: WS.Connection -> IO Bool
+nextIsMarker c = do
+  request c "marker" [["limit" .= int 0, "kinds" .= [int 40000]]]
+  (== eose "marker") <$> hear c
+
+found :: Text -> Event -> Value
+found subId e = toJSON [String "EVENT", String subId, toJSON e]
+
+eose :: Text -> Value
+eose subId = toJSON ["EOSE", subId]
+
+ok :: Event -> Bool -> Text -> Value
+ok e accepted reason = toJSON [String "OK", toJSON e.eventId, Bool accepted, String reason]
+
+-- | The parts of a message as text: of an event only the ID, of a reason only its first word.
+start :: Value -> [Text]
+start message = case fromJSON message of
+  Success parts -> map part parts
+  Error _ -> [T.pack (show message)]
+  where
+    part value = case value of
+      String text -> T.takeWhile (/= ':') text
+      Bool True -> "true"
+      Bool False -> "false"
+      other -> case fromJSON other of
+        Success e -> idText e
+        Error _ -> "?"
+
+int :: Int -> Int
+int = id

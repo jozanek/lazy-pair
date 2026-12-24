@@ -25,11 +25,14 @@ library
     Nostr.Event
     Nostr.Filter
     Nostr.Hex
+    Nostr.Message
     Nostr.Signature
     Relay.Access
+    Relay.Hub
+    Relay.Server
     Relay.Store
   build-depends:
-    aeson, base, bytestring, containers, cryptohash-sha256, text
+    aeson, async, base, bytestring, containers, cryptohash-sha256, network, stm, text, time, websockets
   include-dirs:    cbits/secp256k1 cbits/secp256k1/include
   c-sources:
     cbits/secp256k1/secp256k1_wrapper.c
@@ -39,6 +42,13 @@ library
   cc-options:
     -O2 -DECMULT_WINDOW_SIZE=8 -DCOMB_BLOCKS=2 -DCOMB_TEETH=5
     -DENABLE_MODULE_EXTRAKEYS -DENABLE_MODULE_SCHNORRSIG -DENABLE_MODULE_ECDH
+
+executable lazy-faire
+  import:         shared
+  hs-source-dirs: app
+  main-is:        Main.hs
+  ghc-options:    -threaded
+  build-depends:  base, network, lazy-faire, text, websockets
 
 test-suite tests
   import:         shared
@@ -50,7 +60,11 @@ test-suite tests
     Check
     EventTests
     FilterTests
+    MessageTests
     People
+    ServerTests
     StoreTests
+  -- Four cores, so that clients really meet each other.
+  ghc-options:    -threaded -rtsopts -with-rtsopts=-N4
   build-depends:
-    aeson, base, bytestring, containers, lazy-faire, text
+    aeson, async, base, bytestring, containers, network, lazy-faire, text, time, websockets
