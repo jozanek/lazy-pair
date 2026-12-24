@@ -9,17 +9,35 @@ Your relay, your rules:
 - **Let do:** you write what you want.
 - **Let pass:** other people can send you replies and direct messages.
 
-It runs, but only on your own computer and only in memory: all events are gone when it stops. Done so far: steps 1 to 3 of 7 (the event, the rules, the running relay).
+It runs, but only on your own computer. It keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
 
 It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limits for strangers.
 
 ## Run
 
 ```sh
-cabal run exe:lazy-pair -- OWNER_KEY [PORT]
+cabal run exe:lazy-pair -- OWNER_KEY [PORT] [--data FOLDER]
 ```
 
 `OWNER_KEY` is your public key, 64 hex characters. `PORT` is 8080 if you leave it out. The relay listens only on `127.0.0.1`, so other computers cannot connect.
+
+The relay saves the events in `FOLDER`. Without `--data`, all events are gone when it stops.
+
+## Files
+
+| File | What is in it |
+| --- | --- |
+| `mine.jsonl` | Your events |
+| `inbox.jsonl` | Replies and messages from others |
+| `lock` | Empty. It stops a second relay from using the same folder |
+
+Each line is one event in JSON, in the order of arrival. For a backup, copy the folder.
+
+- **Your events:** when a client gets `OK`, the event is on the disk. A power loss does not lose it.
+- **Events from others:** the system writes them to the disk a bit later. A power loss can lose the last ones, a crash of the relay cannot.
+- **At the start**, the relay removes old versions and deleted events from the files for good. An old version is, for example, your profile before the last change. If the disk is full, the relay leaves them there and starts anyway.
+- **After a crash**, the last line can be incomplete. The relay removes it at the next start.
+- **If another line is damaged**, the relay does not start. It tells you the number of the line and does not change this file.
 
 ## Try it
 
@@ -55,6 +73,7 @@ The first note appears in the second terminal. The relay refuses the second one.
 | `Nostr.Hex` | Lowercase hex text |
 | `Relay.Store` | All events in memory: search, newer versions, deletions |
 | `Relay.Access` | Who may write, and who may read |
+| `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
 | `Relay.Server` | The network: WebSocket connections |
 
@@ -76,7 +95,7 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 cabal test --test-show-details=direct
 ```
 
-You need GHC 9.14.1 and cabal. `test/signed-events.jsonl` has three signed example events from NIP-59 and NIP-17. For all other tests, `test/People.hs` signs events with three fixed test keys. Only the tests can sign. `test/ServerTests.hs` starts the relay on a free port and uses real connections.
+You need GHC 9.14.1 and cabal. `test/signed-events.jsonl` has three signed example events from NIP-59 and NIP-17. For all other tests, `test/People.hs` signs events with three fixed test keys. Only the tests can sign. `test/FilesTests.hs` starts and stops the relay with files in a temporary folder. `test/ServerTests.hs` starts the relay on a free port and uses real connections.
 
 ## Known difference to other programs
 

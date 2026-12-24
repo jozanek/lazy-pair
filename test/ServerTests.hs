@@ -19,6 +19,7 @@ import People
 import Relay.Access
 import Relay.Hub
 import Relay.Server
+import Relay.Store (emptyStore)
 import System.Timeout (timeout)
 
 -- | Alice owns the relay.
@@ -195,7 +196,7 @@ limitsSize = withRelay $ \port -> do
 -- | Without a network, to see exactly when it happens.
 marksSlowClient :: IO [Test]
 marksSlowClient = do
-  relay <- newRelay (Config {owner = key alice})
+  relay <- relayInMemory
   [writer, good, slow] <- replicateM 3 (connect relay)
   forM_ [good, slow] $ \c -> receive relay c "[\"REQ\",\"a\",{}]"
   let publishAndRead e = do
@@ -297,9 +298,12 @@ note2 = event alice 1 2000 [] "note 2"
 notes :: Int -> [Event]
 notes count = [event alice 1 (fromIntegral n) [] (T.pack (show n)) | n <- [1 .. count]]
 
+relayInMemory :: IO Relay
+relayInMemory = newRelay (Config {owner = key alice}) (\_ _ -> pure ()) emptyStore
+
 withRelay :: (Int -> IO a) -> IO a
 withRelay use = do
-  relay <- newRelay (Config {owner = key alice})
+  relay <- relayInMemory
   bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close $ \listening -> do
     port <- Socket.socketPort listening
     withAsync (serve relay listening) $ \_ -> use (fromIntegral port)

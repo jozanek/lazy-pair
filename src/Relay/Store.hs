@@ -2,6 +2,7 @@
 module Relay.Store
   ( Store
   , emptyStore
+  , size
   , save
   , query
   , find
@@ -36,6 +37,10 @@ position event = (Down event.createdAt, event.eventId)
 
 emptyStore :: Store
 emptyStore = Store Map.empty Map.empty Map.empty Map.empty Map.empty
+
+-- | The number of events.
+size :: Store -> Int
+size store = Map.size store.byId
 
 find :: EventId -> Store -> Maybe Event
 find eventId store = Map.lookup eventId store.byId

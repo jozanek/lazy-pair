@@ -6,6 +6,7 @@ import Data.Aeson (eitherDecodeStrict)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import EventTests (eventTests, exampleTests)
+import FilesTests (filesTests)
 import FilterTests (filterTests)
 import MessageTests (messageTests)
 import Nostr.Signature (selfTest)
@@ -18,10 +19,12 @@ main = do
   text <- B.readFile "test/signed-events.jsonl"
   -- One seal (NIP-59) and two envelopes (NIP-17).
   examples@[_, envelope, _] <- either fail pure (traverse eitherDecodeStrict (B8.lines text))
+  files <- filesTests
   live <- serverTests
   runTests $
     map exampleTests examples
       ++ [eventTests, filterTests, messageTests]
       ++ storeTests
       ++ accessTests envelope
+      ++ files
       ++ live

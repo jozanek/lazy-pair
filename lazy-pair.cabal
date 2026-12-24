@@ -33,13 +33,16 @@ library
     Nostr.Message
     Nostr.Signature
     Relay.Access
+    Relay.Files
     Relay.Hub
     Relay.Server
     Relay.Store
   build-depends:
-    aeson, async, base, bytestring, containers, cryptohash-sha256, network, stm, text, time, websockets
+    aeson, async, base, bytestring, containers, cryptohash-sha256, directory, filepath, network, stm, text, time, unix,
+    websockets
   include-dirs:    cbits/secp256k1 cbits/secp256k1/include
   c-sources:
+    cbits/sync.c
     cbits/secp256k1/secp256k1_wrapper.c
     cbits/secp256k1/src/precomputed_ecmult.c
     cbits/secp256k1/src/precomputed_ecmult_gen.c
@@ -64,6 +67,7 @@ test-suite tests
     AccessTests
     Check
     EventTests
+    FilesTests
     FilterTests
     MessageTests
     People
@@ -72,4 +76,7 @@ test-suite tests
   -- Four cores, so that clients really meet each other.
   ghc-options:    -threaded -rtsopts -with-rtsopts=-N4
   build-depends:
-    aeson, async, base, bytestring, containers, network, lazy-pair, text, time, websockets
+    aeson, async, base, bytestring, containers, directory, filepath, network, lazy-pair, process, text, time, unix,
+    websockets
+  -- One test starts the real program.
+  build-tool-depends: lazy-pair:lazy-pair

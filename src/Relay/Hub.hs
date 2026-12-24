@@ -8,11 +8,12 @@ module Relay.Hub
   , receive
   , nextMessages
   , waitUntilTooSlow
+  , report
   ) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (evaluate)
+import Control.Exception (Exception (..), IOException, evaluate, mask_, try)
 import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.Foldable (for_)
@@ -28,9 +29,11 @@ import Nostr.Filter
 import Nostr.Message
 import Relay.Access
 import Relay.Store
+import System.IO (hPutStrLn, stderr)
 
 data Relay = Relay
   { config :: !Config
+  , keep :: !(File -> Event -> IO ())
   , store :: !(TVar Store)
   , clients :: !(TVar (Map Unique Client))
   , writing :: !(MVar ()) -- held by the one client that publishes at this moment
@@ -53,8 +56,10 @@ maxFilters = 100
 maxStored :: Int
 maxStored = 500
 
-newRelay :: Config -> IO Relay
-newRelay config = Relay config <$> newTVarIO emptyStore <*> newTVarIO Map.empty <*> newMVar ()
+-- | @newRelay config keep store@ starts with the events of this store. It calls @keep@ for each new event,
+-- before it tells anybody about the event. If @keep@ throws an 'IOException', the relay does not take the event.
+newRelay :: Config -> (File -> Event -> IO ()) -> Store -> IO Relay
+newRelay config keep store = Relay config keep <$> newTVarIO store <*> newTVarIO Map.empty <*> newMVar ()
 
 connect :: Relay -> IO Client
 connect relay = do
@@ -92,11 +97,18 @@ publish relay event client = withMVar relay.writing $ \_ -> do
   current <- readTVarIO relay.store
   decision <- evaluate (accept relay.config loggedIn now current event)
   case decision of
-    SaveTo _ -> do
-      atomically $ do
-        writeTVar relay.store $! save event current
-        sendToReaders relay event
-      pure (Answer event.eventId True "")
+    SaveTo file -> do
+      -- If this client leaves now, its thread ends. With 'mask_' it does not end between file and memory.
+      saved <- try . mask_ $ do
+        relay.keep file event
+        atomically $ do
+          writeTVar relay.store $! save event current
+          sendToReaders relay event
+      case saved of
+        Right () -> pure (Answer event.eventId True "")
+        Left problem -> do
+          report (problem :: IOException)
+          pure (Answer event.eventId False "error: the relay could not save this event")
     ForwardOnly -> do
       atomically (sendToReaders relay event)
       pure (Answer event.eventId True "")
@@ -149,3 +161,7 @@ endSubscription client subId reason = do
 -- | Waits while the queue is full. Only use it for the client that is served here.
 send :: Client -> [RelayMessage] -> STM ()
 send client messages = unless (null messages) (writeTBQueue client.outgoing messages)
+
+-- | Tells the owner about a problem, in the terminal.
+report :: Exception e => e -> IO ()
+report = hPutStrLn stderr . ("Problem: " ++) . displayException
