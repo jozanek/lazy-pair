@@ -191,7 +191,8 @@ onlyUser = 0o600
 -- The store has this event already. If the file for others is full, the relay writes it again from the store.
 --
 -- An event of the owner is safe from a power loss when this returns. For the events of others,
--- the system decides when it writes them to the disk. So a stranger cannot keep the disk busy.
+-- the system decides when it writes them to the disk. So a single event from a stranger does not keep the disk busy.
+-- But when the file for others is full, the relay writes and syncs up to 90 MB. This can happen again after 10 MB.
 append :: Files -> File -> Event -> Store -> IO ()
 append files file event store = case file of
   Mine -> appendLine files.mine line (sync files.mine)

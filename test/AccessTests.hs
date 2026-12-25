@@ -3,6 +3,7 @@ module AccessTests (accessTests) where
 import Check
 import Data.Aeson
 import Data.List (mapAccumL)
+import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -73,7 +74,7 @@ writeTests example =
     startsRefusal prefix decision = case decision of
       Refuse text -> (prefix <> ": ") `T.isPrefixOf` text
       _ -> False
-    forExample = newConfig (maybe (error "no receiver") id (readPubKey (T.concat (tagValues "p" example))))
+    forExample = newConfig (fromMaybe (error "no receiver") (readPubKey (T.concat (tagValues "p" example))))
 
 limitTests :: (String, [Test])
 limitTests =
