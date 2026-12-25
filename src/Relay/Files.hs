@@ -34,7 +34,6 @@ import System.Posix.IO.ByteString (fdWrite)
 data Files = Files
   { mine :: !Fd
   , inbox :: !(IORef Fd) -- a new file takes its place when it is full
-  , inboxRoom :: !(IORef Int) -- of all lines in the file, also of events that are not in the store any more
   , inboxPath :: !FilePath
   , config :: !Config
   , say :: !(String -> IO ())
@@ -66,8 +65,7 @@ withFiles say folder config use = bracket (lockFolder folder) hClose $ \_ -> do
       -- When its client sends it again, the answer is only "duplicate", so this is the last chance.
       sync mine
       syncFolder folder -- because the files can be new
-      inboxRoom <- newIORef (usedRoom store) -- too low if the cleanup failed, but the limit in bytes still counts then
-      use Files {mine, inbox, inboxRoom, inboxPath, config, say} store
+      use Files {mine, inbox, inboxPath, config, say} store
   where
     minePath = folder </> "mine.jsonl"
     inboxPath = folder </> "inbox.jsonl"
@@ -197,28 +195,22 @@ onlyUser = 0o600
 append :: Files -> File -> Event -> Store -> IO ()
 append files file event store = case file of
   Mine -> appendLine files.mine line (sync files.mine)
-  Inbox -> appendToInbox files line (roomFor event store) store
+  Inbox -> appendToInbox files line store
   where
     line = Lazy.toStrict (toLazyByteString (toLine event))
 
--- | The file has two limits: its size, and the room of all its lines together. Events with many short tags are small
--- in the file, but need much room in the store. So the store drops them soon, and the file could keep thousands of them.
--- The next start would read them all, and need about 4 seconds. With the limit for the room, it needs less than 1.
--- This limit is twice the one of the store. If both were the same, strangers could make the relay write the file
--- again for each 150 of these small events.
-appendToInbox :: Files -> ByteString -> Int -> Store -> IO ()
-appendToInbox files line room store = do
+-- | Only the size of the file counts here. Events with many short tags are small in the file, but need much room
+-- in the store. So the file can have many events that the store dropped, and the next start reads them all.
+-- That needs about as long as a start with a full inbox of normal reactions.
+appendToInbox :: Files -> ByteString -> Store -> IO ()
+appendToInbox files line store = do
   old <- readIORef files.inbox
   before <- Posix.fileSize <$> Posix.getFdStatus old
-  newRoom <- (+ room) <$> readIORef files.inboxRoom
-  if fromIntegral before + B.length line <= files.config.maxInbox && newRoom <= 2 * files.config.maxInbox
-    then do
-      appendLine old line (pure ())
-      writeIORef files.inboxRoom newRoom
+  if fromIntegral before + B.length line <= files.config.maxInbox
+    then appendLine old line (pure ())
     else do
       new <- replaceEvents files.inboxPath (inboxEvents store) store
       writeIORef files.inbox new
-      writeIORef files.inboxRoom (usedRoom store)
       -- The event is in the file now. An error here must not tell the client something else.
       ignoreErrors $ do
         Posix.closeFd old
