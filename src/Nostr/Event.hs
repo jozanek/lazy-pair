@@ -7,6 +7,7 @@ module Nostr.Event
   , checkEvent
   , computeId
   , serialize
+  , jsonSize
 
     -- * Kinds
   , KindClass (..)
@@ -191,6 +192,10 @@ fields event =
   , "content" .= event.content
   , "sig" .= event.signature
   ]
+
+-- | The number of bytes of the event as JSON.
+jsonSize :: Event -> Int
+jsonSize = fromIntegral . Lazy.length . encode
 
 instance FromJSON EventId where parseJSON = parseHex 32 EventId
 instance FromJSON PubKey where parseJSON = parseHex 32 PubKey

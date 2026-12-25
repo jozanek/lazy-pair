@@ -2,6 +2,7 @@ module AccessTests (accessTests) where
 
 import Check
 import Data.Aeson
+import Data.List (mapAccumL)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as T
@@ -12,7 +13,7 @@ import Relay.Store
 
 -- | Alice owns the relay. The argument is a real envelope from NIP-17.
 accessTests :: Event -> [(String, [Test])]
-accessTests example = [writeTests example, readTests]
+accessTests example = [writeTests example, limitTests, readTests]
 
 now :: Num a => a
 now = 1700000000
@@ -72,6 +73,29 @@ writeTests example =
       Refuse text -> (prefix <> ": ") `T.isPrefixOf` text
       _ -> False
     forExample = Config {owner = maybe (error "no receiver") id (readPubKey (T.concat (tagValues "p" example)))}
+
+limitTests :: (String, [Test])
+limitTests =
+  ( "Limits for others"
+  , [ equal "an event of 64 KiB is fine" (decide (reply 65536)) (SaveTo Inbox)
+    , equal "one byte more is refused" (decide (reply 65537)) (Refuse "invalid: this relay takes at most 64 KiB for an event from others")
+    , equal "the owner can send more" (decide (event alice 3 now [] (T.replicate 300000 "a"))) (SaveTo Mine)
+    , equal "events from others have a limit in time" (isLimited relay nobody (reply 1000)) True
+    , equal "the owner's events have none" (isLimited relay nobody note) False
+    , equal "the owner's key without the owner's signature does not help" (isLimited relay nobody note {content = "changed"}) True
+    , equal "after the login, the owner can bring events from others" (isLimited relay (Set.singleton (key alice)) (reply 1000)) False
+    , equal "another login does not help" (isLimited relay (Set.singleton (key bob)) (reply 1000)) True
+    , equal "30 events at once are fine, one more is not" (inTime (replicate 31 0)) (replicate 30 True ++ [False])
+    , equal "an event stops counting after a minute" (inTime ([0 .. 29] ++ [59.9, 60, 60.5, 61])) (replicate 30 True ++ [False, True, False, True])
+    , equal "a refused event does not count" (inTime (replicate 30 0 ++ [1 .. 59] ++ replicate 30 60)) (replicate 30 True ++ replicate 59 False ++ replicate 30 True)
+    ]
+  )
+  where
+    decide = accept relay nobody now emptyStore
+    inTime = snd . mapAccumL (\earlier time -> maybe (earlier, False) (,True) (countEvent time earlier)) []
+    note = event alice 1 now [] ""
+    -- A reply that has exactly this many bytes as JSON.
+    reply bytes = event bob 1 now [to alice] (T.replicate (bytes - jsonSize (event bob 1 now [to alice] "")) "a")
 
 readTests :: (String, [Test])
 readTests =

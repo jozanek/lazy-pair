@@ -4,12 +4,15 @@ module Relay.Access
   , File (..)
   , Decision (..)
   , accept
+  , isLimited
+  , countEvent
   , canRead
   , refuseRequest
   ) where
 
 import Control.Monad (when)
 import Data.Bifunctor (first)
+import Data.Either (isLeft)
 import Data.Int (Int64)
 import Data.Maybe (mapMaybe)
 import Data.Set (Set)
@@ -41,6 +44,8 @@ data Decision
 accept :: Config -> Set PubKey -> Int64 -> Store -> Event -> Decision
 accept config logins now store event = either id id $ do
   file <- chooseFile config store event
+  when (file == Inbox && jsonSize event > maxFromOthers) $
+    Left (Refuse "invalid: this relay takes at most 64 KiB for an event from others")
   when (event.kind == loginKind) $
     Left (Refuse "invalid: send a login event with AUTH")
   when (isProtected && Set.notMember event.author logins) $
@@ -73,6 +78,26 @@ chooseFile config store event
     deletesOwnEvent =
       any ((== event.author) . (.author)) $
         mapMaybe (\target -> readEventId target >>= (`find` store)) (tagValues "e" event)
+
+-- | The owner can send bigger events, because real follow lists can have 300 KiB.
+maxFromOthers :: Int
+maxFromOthers = 64 * 1024
+
+-- | Does this event count for the limit of its connection? The owner can write as fast as they want.
+-- After the login, they can also bring many events from others, for example from another relay.
+-- Everybody can write the owner's key into an event, so without a login only a correct signature helps.
+isLimited :: Config -> Set PubKey -> Event -> Bool
+isLimited config logins event =
+  Set.notMember config.owner logins && (event.author /= config.owner || isLeft (checkEvent event))
+
+-- | @countEvent now earlier@ adds one event to the times of the earlier ones (in seconds, newest first).
+-- 'Nothing' if there are already 30 in the last minute.
+countEvent :: Double -> [Double] -> Maybe [Double]
+countEvent now earlier
+  | length lastMinute >= 30 = Nothing
+  | otherwise = Just (now : lastMinute)
+  where
+    lastMinute = takeWhile (> now - 60) earlier
 
 -- | What other people may send to the owner. Follow lists (kind 3) are not here on purpose:
 -- they also name the owner in a @p@ tag, and each follower would store one.

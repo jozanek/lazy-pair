@@ -29,7 +29,7 @@ serverTests =
     id
     [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed]
     , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
-    , group "Limits" [limitsStored, limitsRequests, limitsSize, marksSlowClient, endsSlowConnection]
+    , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
     ]
   where
@@ -191,6 +191,26 @@ limitsSize = withRelay $ \port -> do
     [ equal "an event of 500 KB is accepted" (start fits !! 2) "true"
     , check "an event of 550 KB ends the connection" (isNothing tooBig)
     , check "the relay still works for others" after
+    ]
+
+-- | 'AccessTests' has the tests for the time.
+limitsOthers :: IO [Test]
+limitsOthers = withRelay $ \port -> client port $ \c -> do
+  let reply n = event bob 1 n [to alice] "reply"
+      answerTo connection e = publish connection e >> hear connection
+  answers <- mapM (answerTo c . reply) [1 .. 30]
+  tooFast <- answerTo c (reply 31)
+  owners <- answerTo c note
+  false <- answerTo c note {content = "Alice did not sign this"}
+  other <- client port $ \c2 -> answerTo c2 (reply 31)
+  big <- client port $ \c2 -> answerTo c2 (event bob 1 1 [to alice] (T.replicate 65536 "a"))
+  pure
+    [ equal "30 replies in a minute are fine" (map ((!! 2) . start) answers) (replicate 30 "true")
+    , equal "one more is refused" (start tooFast) ["OK", idText (reply 31), "false", "rate-limited"]
+    , equal "the owner can still write on this connection" owners (ok note True "")
+    , equal "nobody else can do that with the owner's key" (drop 2 (start false)) ["false", "rate-limited"]
+    , equal "another connection has its own limit" other (ok (reply 31) True "")
+    , equal "a reply of more than 64 KiB is refused, and the connection stays" (drop 2 (start big)) ["false", "invalid"]
     ]
 
 -- | Without a network, to see exactly when it happens.
