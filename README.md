@@ -11,7 +11,7 @@ Your relay, your rules:
 
 It runs, but only on your own computer. With `--data FOLDER`, it keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
 
-It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limits for strangers.
+It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login, and strangers can still fill the disk.
 
 ## Run
 
@@ -82,7 +82,7 @@ The first note appears in the second terminal. The relay refuses the second one.
 | `Nostr.Signature` | The signature check, done by the C library libsecp256k1 |
 | `Nostr.Hex` | Lowercase hex text |
 | `Relay.Store` | All events in memory: search, newer versions, deletions |
-| `Relay.Access` | Who may write, and who may read |
+| `Relay.Access` | Who may write, how much, and who may read |
 | `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
 | `Relay.Server` | The network: WebSocket connections |
@@ -98,6 +98,15 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 | Filters in one request | 100 |
 | Stored events for each filter | 500 |
 | Waiting messages for a slow client | 1000, then its connection ends |
+
+These limits are only for events from others:
+
+| What | Limit |
+| --- | --- |
+| Size of one event | 64 KiB |
+| Events for each connection | 30 in a minute |
+
+The relay has no login yet, so it cannot know which connection is yours. If you copy replies from another relay to this one, the limit of 30 in a minute counts for you too.
 
 ## Test
 

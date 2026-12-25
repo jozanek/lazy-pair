@@ -24,6 +24,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Unique (Unique, newUnique)
+import GHC.Clock (getMonotonicTime)
 import Nostr.Event
 import Nostr.Filter
 import Nostr.Message
@@ -43,6 +44,7 @@ data Client = Client
   { name :: !Unique
   , logins :: !(TVar (Set PubKey)) -- always empty until the relay knows AUTH
   , subscriptions :: !(TVar (Map SubId [Filter]))
+  , sent :: !(TVar [Double]) -- when its last events came, for 'countEvent'
   , outgoing :: !(TBQueue [RelayMessage]) -- everything that the relay sends to this client
   , tooSlow :: !(TVar Bool)
   }
@@ -64,7 +66,8 @@ newRelay config keep store = Relay config keep <$> newTVarIO store <*> newTVarIO
 connect :: Relay -> IO Client
 connect relay = do
   name <- newUnique
-  client <- Client name <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTBQueueIO 1000 <*> newTVarIO False
+  client <-
+    Client name <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTBQueueIO 1000 <*> newTVarIO False
   atomically (modifyTVar' relay.clients (Map.insert name client))
   pure client
 
@@ -82,11 +85,31 @@ waitUntilTooSlow client = atomically (readTVar client.tooSlow >>= check)
 -- | Handles one message from a client.
 receive :: Relay -> Client -> ByteString -> IO ()
 receive relay client bytes = case readMessage bytes of
-  Right (Publish event) -> publish relay event client >>= atomically . send client . pure
+  Right (Publish event) -> do
+    tooFast <- isTooFast relay event client
+    answer <- if tooFast then pure (Answer event.eventId False slowDown) else publish relay event client
+    atomically (send client [answer])
   Right (Subscribe subId filters) -> atomically (subscribe relay client subId filters)
   Right (Unsubscribe subId) -> atomically (unsubscribe client subId)
   Left (Closed subId reason) -> atomically (endSubscription client subId reason)
   Left answer -> atomically (send client [answer])
+  where
+    slowDown = "rate-limited: this relay takes at most 30 events in a minute, try again later"
+
+-- | Counts the event, if there is a limit for it. An event that is too fast does not count,
+-- so a client that tries again and again still gets its 30 events in a minute.
+isTooFast :: Relay -> Event -> Client -> IO Bool
+isTooFast relay event client = do
+  now <- getMonotonicTime -- not the time of day, because that can jump
+  atomically $ do
+    loggedIn <- readTVar client.logins
+    if isLimited relay.config loggedIn event then count now else pure False
+  where
+    count now = do
+      earlier <- readTVar client.sent
+      case countEvent now earlier of
+        Just times -> False <$ writeTVar client.sent times
+        Nothing -> pure True
 
 -- | Decides, stores and sends to the live readers. Only one client at a time can do this,
 -- because the decision must fit the store that the event goes to.
