@@ -5,13 +5,13 @@ import Check
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (cancel, mapConcurrently, withAsync)
 import Control.Exception (IOException, bracket, bracket_, try, uninterruptibleMask_)
-import Control.Monad (forM, when)
+import Control.Monad (forM, replicateM, when)
 import Data.Aeson
 import Data.Bits ((.&.))
-import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Either (isLeft)
 import Data.IORef
 import Data.List (isInfixOf)
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -31,24 +31,24 @@ import System.Posix (fileMode, getFileStatus)
 import System.Posix.Resource
 import System.Posix.Signals (Handler (Ignore), fileSizeLimitExceeded, installHandler)
 import System.Posix.Temp (mkdtemp)
-import System.Process (CreateProcess (..), proc, readCreateProcessWithExitCode)
+import System.Process (proc, readCreateProcessWithExitCode)
 import System.Timeout (timeout)
 
 -- | Alice owns the relay. Each scenario has its own folder.
 -- No test can see if an event survives a power loss, so nothing here checks the calls of @sync@.
 filesTests :: IO [(String, [Test])]
 filesTests = do
-  alone <- withFolder undoesHalfWrite
+  alone <- (++) <$> withFolder undoesHalfWrite <*> withFolder usesFolderOnce
   together <-
     mapConcurrently
       withFolder
       [ sameAfterRestart
+      , keepsOldVersions
       , repairsEnd
       , keepsWholeEnd
       , startsWithoutCleanup
       , stopsAtDamage
       , stopsForOtherOwner
-      , usesFolderOnce
       , explainsBadFolder
       , finishesForLeavingClient
       , survivesFailure
@@ -69,8 +69,8 @@ sameAfterRestart folder = do
     [ equal "the files hold all events in the order of arrival, but no short-lived event" written $
         map (map idText) [[profile1, note, mistake, profile2, request1, request2], [reply, badReply, bobsRequest, letter1, letter2]]
     , equal "the relay gives the same answers after a restart" after before
-    , equal "the start removes old and deleted events from the files" cleaned $
-        map (map idText) [[note, profile2, request1, request2], [reply, bobsRequest, letter1]]
+    , equal "the start removes deleted events from the files, but not the old profile" cleaned $
+        map (map idText) [[profile1, note, profile2, request1, request2], [reply, bobsRequest, letter1]]
     , equal "it says so for each file" (length said) 2
     , equal "the answers are still the same after a second restart" again before
     , equal "the second start has nothing to remove" saidAgain []
@@ -104,6 +104,33 @@ sameAfterRestart folder = do
       , [object ["ids" .= map idText life]]
       , [object ["kinds" .= [1059 :: Int]]]
       ]
+
+-- | An app can overwrite a follow list by mistake. Then the file has the last good one.
+keepsOldVersions :: FilePath -> IO [Test]
+keepsOldVersions folder = do
+  replaced <- twoStartsAfter "replaced" [good, broken]
+  deleted <- twoStartsAfter "deleted" [good, broken, request]
+  renewed <- twoStartsAfter "renewed" [good, broken, request, new]
+  pure
+    [ equal "an old list stays in the file, but the relay uses only the newest one" replaced $
+        (["good", "broken"], [["broken"], ["broken"]])
+    , equal "if the newest list is deleted, the older ones go too, and none comes back" deleted $
+        (["request"], [["request"], ["request"]])
+    , equal "but they stay if there is a new list before the next start" renewed $
+        (["good", "request", "new"], [["new", "request"], ["new", "request"]])
+    ]
+  where
+    good = event alice 3 1 [] "good"
+    broken = event alice 3 2 [] "broken"
+    request = event alice 5 3 [deletes broken] "request"
+    new = event alice 3 4 [] "new"
+    -- What the file has after two more starts, and what the relay uses after each of them.
+    twoStartsAfter name events = do
+      let own = folder </> name
+      _ <- session own $ \relay _ -> mapM_ (publish relay) events
+      used <- replicateM 2 (fst <$> session own (\_ store -> pure (contents store)))
+      kept <- eventsIn (mine own)
+      pure (map (.content) kept, used)
 
 -- | Cuts the last line at different places, as a crash can do it.
 repairsEnd :: FilePath -> IO [Test]
@@ -144,13 +171,13 @@ keepsWholeEnd folder = do
 -- | The cleanup needs space for a new file, so it can fail on a full disk. Here, a folder has the name of that file.
 startsWithoutCleanup :: FilePath -> IO [Test]
 startsWithoutCleanup folder = do
-  _ <- session folder $ \relay _ -> mapM_ (publish relay) [event alice 0 1 [] "old", event alice 0 2 [] "new"]
+  _ <- session folder $ \relay _ -> mapM_ (publish relay) mistakeAndRequest
   whole <- B.readFile (mine folder)
   createDirectory (mine folder ++ ".new")
   (stored, said) <- session folder $ \_ store -> pure (contents store)
   after <- B.readFile (mine folder)
   pure
-    [ equal "the relay also starts when the cleanup fails" stored ["new"]
+    [ equal "the relay also starts when the cleanup fails" stored ["request"]
     , check "it says so" (any ("Could not remove" `isInfixOf`) said)
     , equal "the old file stays as it was" after whole
     ]
@@ -174,9 +201,13 @@ stopsForOtherOwner :: FilePath -> IO [Test]
 stopsForOtherOwner folder = do
   _ <- session folder $ \relay _ -> publish relay (event alice 1 1 [] "note")
   problem <- problemOf (withFiles (const (pure ())) folder (key bob) (\_ _ -> pure ()))
-  pure [check "the relay does not start with the files of another owner" ("another key" `isInfixOf` problem)]
+  pure
+    [ equal "the relay does not start with the files of another owner" problem $
+        mine folder ++ " belongs to another key. Check the key and the folder."
+    ]
 
--- | The lock works between two programs, so this starts the real one.
+-- | The lock works between two programs, so this starts the real one. As long as the new process runs,
+-- it also holds all locks of this program, so no other scenario may run at the same time.
 usesFolderOnce :: FilePath -> IO [Test]
 usesFolderOnce folder = do
   (second, _) <- session folder $ \_ _ -> timeout 5000000 (readCreateProcessWithExitCode program "")
@@ -187,8 +218,7 @@ usesFolderOnce folder = do
         (Just (ExitFailure 1, "", "Another relay already uses the folder " ++ folder ++ ".\n"))
     ]
   where
-    -- Without 'close_fds', the program would also hold the locks of the other scenarios.
-    program = (proc "lazy-pair" [T.unpack (keyText alice), "--data", folder]) {close_fds = True}
+    program = proc "lazy-pair" [T.unpack (keyText alice), "--data", folder]
 
 -- | A wrong folder must give a message that a person can read.
 explainsBadFolder :: FilePath -> IO [Test]
@@ -208,12 +238,12 @@ undoesHalfWrite folder = do
     limits <- getResourceLimit ResourceFileSize
     let limited = limits {softLimit = ResourceLimit (fromIntegral (B.length before) + 100)}
     failed <- bracket_ (setResourceLimit ResourceFileSize limited) (setResourceLimit ResourceFileSize limits) $
-      try (append files Mine two)
+      try @IOException (append files Mine two)
     after <- B.readFile (mine folder)
     append files Mine three
     ids <- idsIn (mine folder)
     pure
-      [ check "a write that fails in the middle of a line is an error" (either (\(_ :: IOException) -> True) (const False) failed)
+      [ check "a write that fails in the middle of a line is an error" (isLeft failed)
       , equal "the file is the same as before" after before
       , equal "the next event gets its own line after that" ids (map idText [one, three])
       ]
@@ -259,7 +289,7 @@ survivesFailure _ = do
 hidesFiles :: FilePath -> IO [Test]
 hidesFiles folder = do
   let modes = mapM (fmap ((.&. 0o777) . fileMode) . getFileStatus) [mine folder, inbox folder]
-  _ <- session folder $ \relay _ -> mapM_ (publish relay) [event alice 0 n [] "profile" | n <- [1 .. 2]]
+  _ <- session folder $ \relay _ -> mapM_ (publish relay) mistakeAndRequest
   new <- modes
   (_, said) <- session folder (\_ _ -> pure ())
   cleaned <- modes
@@ -302,9 +332,18 @@ hear client = fromMaybe [Notice "no message came"] <$> timeout 5000000 (nextMess
 publish :: Relay -> Event -> IO [RelayMessage]
 publish relay e = connect relay >>= \client -> ask relay client (toJSON [String "EVENT", toJSON e])
 
+-- | After these two events, the next start has something to remove.
+mistakeAndRequest :: [Event]
+mistakeAndRequest = [mistake, event alice 5 2 [deletes mistake] "request"]
+  where
+    mistake = event alice 1 1 [] "a mistake"
+
 -- | The content of all events, newest first.
 contents :: Store -> [Text]
 contents = map (.content) . query (const True) [wants []]
 
+eventsIn :: FilePath -> IO [Event]
+eventsIn path = mapMaybe decodeStrict . B8.lines <$> B.readFile path
+
 idsIn :: FilePath -> IO [Text]
-idsIn path = map idText . mapMaybe (decodeStrict :: ByteString -> Maybe Event) . B8.lines <$> B.readFile path
+idsIn path = map idText <$> eventsIn path

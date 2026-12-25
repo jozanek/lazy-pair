@@ -9,7 +9,7 @@ Your relay, your rules:
 - **Let do:** you write what you want.
 - **Let pass:** other people can send you replies and direct messages.
 
-It runs, but only on your own computer. It keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
+It runs, but only on your own computer. With `--data FOLDER`, it keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
 
 It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limits for strangers.
 
@@ -21,7 +21,13 @@ cabal run exe:lazy-pair -- OWNER_KEY [PORT] [--data FOLDER]
 
 `OWNER_KEY` is your public key, 64 hex characters. `PORT` is 8080 if you leave it out. The relay listens only on `127.0.0.1`, so other computers cannot connect.
 
-The relay saves the events in `FOLDER`. Without `--data`, all events are gone when it stops.
+The relay saves the events in `FOLDER`. Without `--data`, all events are gone when it stops. For example:
+
+```sh
+cabal run exe:lazy-pair -- OWNER_KEY --data ~/lazy-pair-data
+```
+
+Use a folder outside of this repository. The files have messages from other people, and these must not get into a commit.
 
 ## Files
 
@@ -34,8 +40,12 @@ The relay saves the events in `FOLDER`. Without `--data`, all events are gone wh
 Each line is one event in JSON, in the order of arrival. For a backup, copy the folder.
 
 - **Your events:** when a client gets `OK`, the event is on the disk. A power loss does not lose it.
-- **Events from others:** the system writes them to the disk a bit later. A power loss can lose the last ones, a crash of the relay cannot.
-- **At the start**, the relay removes old versions and deleted events from the files for good. An old version is, for example, your profile before the last change. If the disk is full, the relay leaves them there and starts anyway.
+- **Events from others:** the system writes them to the disk a bit later. A power loss can lose the last ones, a crash of the relay cannot. This is also true for your own copies of the direct messages that you send. A one-time key signs each copy, so the relay cannot see that it is from you, and puts it into `inbox.jsonl`.
+- **At the start**, the relay removes deleted events from the files for good. If the disk is full, it leaves them there and starts anyway.
+- **Old versions** stay in `mine.jsonl`, for example your follow list before the last change. Clients get only the newest version.
+  - To use an old version again, sign it with a new time, for example with `nak event --ts NEW_TIME`.
+  - An old version with private data also stays, until you delete it by its ID. If you delete the address, all versions go.
+  - If you delete the newest version by its ID, publish a new one before you start the relay again. If not, the older versions go too.
 - **After a crash**, the last line can be incomplete. The relay removes it at the next start.
 - **If another line is damaged**, the relay does not start. It tells you the number of the line and does not change this file.
 
