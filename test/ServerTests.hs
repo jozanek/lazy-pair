@@ -16,7 +16,7 @@ import Network.Socket qualified as Socket
 import Network.WebSockets qualified as WS
 import Nostr.Event
 import People
-import Relay.Access
+import Relay.Config
 import Relay.Hub
 import Relay.Server
 import Relay.Store (emptyStore)
@@ -319,7 +319,9 @@ notes :: Int -> [Event]
 notes count = [event alice 1 (fromIntegral n) [] (T.pack (show n)) | n <- [1 .. count]]
 
 relayInMemory :: IO Relay
-relayInMemory = newRelay (Config {owner = key alice}) (\_ _ -> pure ()) emptyStore
+relayInMemory = newRelay config (\_ _ _ -> pure ()) (emptyStore config)
+  where
+    config = newConfig (key alice)
 
 withRelay :: (Int -> IO a) -> IO a
 withRelay use = do

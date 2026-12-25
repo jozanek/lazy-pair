@@ -5,22 +5,28 @@ import Data.Aeson
 import Data.Aeson.Types (Pair)
 import Data.List (nub, permutations, sort)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Nostr.Event
 import People
+import Relay.Config
 import Relay.Store
 
+-- | Alice owns the relay.
 storeTests :: [(String, [Test])]
-storeTests = [searchTests, replaceTests, deleteTests]
+storeTests = [searchTests, replaceTests, deleteTests, limitTests]
 
 -- | Saves the events in this order. The answer is the content of all stored events, newest first.
 contents :: [Event] -> [Text]
 contents = search [[]]
 
 search :: [[Pair]] -> [Event] -> [Text]
-search filters events = map (.content) (query (const True) (map wants filters) (saveAll events))
+search filters = searchIn filters . saveAll
+
+searchIn :: [[Pair]] -> Store -> [Text]
+searchIn filters store = map (.content) (query (const True) (map wants filters) store)
 
 saveAll :: [Event] -> Store
-saveAll = foldl (flip save) emptyStore
+saveAll = foldl (flip save) (emptyStore (newConfig (key alice)))
 
 number :: Int -> Int
 number = id
@@ -114,3 +120,50 @@ deleteTests =
     article time = event alice 30023 time [["d", "a:b"]]
     articleTag = ["a", "30023:" <> keyText alice <> ":a:b"]
     byAddress person = event person 5 9 [articleTag] "request"
+
+-- | The events in these tests all have the same size. The later an event arrives, the older is its time.
+limitTests :: (String, [Test])
+limitTests =
+  ( "The limit for events from others"
+  , [ equal "the first arrivals go first, no matter which time they have" (keep 3 (map letter [1 .. 5])) ["3", "4", "5"]
+    , equal "the owner's events never go" (keep 3 (note : map letter [1 .. 5])) ["note", "3", "4", "5"]
+    , equal "the owner's events need no room" (keep 3 (map letter [1 .. 3] ++ [note])) ["note", "1", "2", "3"]
+    , equal "a deleted event makes room" (keep 3 (map letter [1 .. 3] ++ [ownerDeletes [1, 2], letter 4, letter 5])) ["request", "3", "4", "5"]
+    , equal "but only once" (keep 3 (map letter [1 .. 3] ++ [ownerDeletes [1, 1], letter 4, letter 5])) ["request", "3", "4", "5"]
+    , equal "a deletion request can go too" (keep 3 (letter 1 : bobDeletes [1] : map letter [2 .. 4])) ["2", "3", "4"]
+    , equal "but its event does not come back" (obstacle (letter 1) (store 3 (letter 1 : bobDeletes [1] : map letter [2 .. 4]))) (Just Deleted)
+    , equal "also not when the request itself needs the room" (obstacle (letter 1) (store 1 [letter 1, bobDeletes [1]])) (Just Deleted)
+    , equal "an event that went for room can come back" (obstacle (letter 1) (store 3 (map letter [1 .. 5]))) Nothing
+    , equal "the store does not remember an unknown ID from others" (obstacle (letter 2) (store 3 [letter 1, bobDeletes [1, 2]])) Nothing
+    , equal "it remembers an unknown ID from the owner" (obstacle (letter 2) (store 3 [ownerDeletes [2]])) (Just Deleted)
+    , equal "many short tags count more than their size, because they need more memory" (contentsOf (big [manyTags "1", manyTags "2"])) ["2"]
+    , equal "a long text of the same size counts only with its size" (contentsOf (big [longText 1, longText 2])) (map (.content) [longText 2, longText 1])
+    , equal "removing such an event makes the same room again" (contentsOf (big (manyTags "1" : deletesMany "1" : map longText [1 .. 9]))) ("request" : map ((.content) . longText) [9, 8 .. 1])
+    , equal
+        "one request deletes only the own events of its author"
+        (keep 9 [letter 1, carols, event carol 5 1000 [deletes (letter 1), deletes carols] "r"])
+        ["1", "r"]
+    , equal
+        "the receiver of a copy cannot delete the owner's copy"
+        (keep 9 [shared, event carol 5 1000 [deletes shared] "r"])
+        ["shared", "r"]
+    ]
+  )
+  where
+    letter n = event bob 1059 (9000 - fromIntegral n) [to alice] (T.pack (show (number n)))
+    carols = event carol 1059 5000 [to alice] "c"
+    shared = event bob 1059 9000 [to alice, to carol] "shared"
+    note = event alice 1 9500 [] "note"
+    ownerDeletes targets = event alice 5 9400 (map (deletes . letter) targets) "request"
+    -- With "pad" and this kind, one request for one event has the size of a letter.
+    bobDeletes targets = event bob 5 1000 (map (deletes . letter) targets) "pad1"
+    -- Both have about 6.5 KB as JSON. With 1000 strings, the first one counts as 64 KB.
+    manyTags = event bob 1059 1000 (to alice : replicate 1000 ["a"])
+    longText n = event bob 1059 (2000 + n) [to alice] (T.pack (show n) <> T.replicate 6000 "a")
+    deletesMany text = event alice 5 9400 [deletes (manyTags text)] "request"
+    -- Has 90 KB for events from others.
+    big = foldl (flip save) (emptyStore (newConfig (key alice)) {maxInbox = 100000})
+    keep count = contentsOf . store count
+    contentsOf = searchIn [[]]
+    -- Has room for exactly this many letters.
+    store count = foldl (flip save) (emptyStore (newConfig (key alice)) {maxInbox = 10 * ((count * (jsonSize (letter 1) + 1) + 8) `div` 9)})

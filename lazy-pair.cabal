@@ -33,6 +33,7 @@ library
     Nostr.Message
     Nostr.Signature
     Relay.Access
+    Relay.Config
     Relay.Files
     Relay.Hub
     Relay.Server
