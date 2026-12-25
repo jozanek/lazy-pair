@@ -3,7 +3,7 @@ module EventTests (eventTests, exampleTests) where
 import Check
 import Data.Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
-import Data.ByteString qualified as B
+import Data.ByteString.Short qualified as B
 import Data.Text (Text)
 import Data.Text qualified as T
 import Nostr.Event
