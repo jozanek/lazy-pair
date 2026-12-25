@@ -20,6 +20,7 @@ import Data.Aeson.Types (Pair)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Internal (unsafeCreate)
+import Data.ByteString.Short (fromShort, toShort)
 import Data.ByteString.Unsafe (unsafeUseAsCString)
 import Data.Int (Int64)
 import Data.Text (Text)
@@ -70,7 +71,7 @@ withKeyPair (Person secret) use =
     use pair
 
 key :: Person -> PubKey
-key person = PubKey . unsafeCreate 32 $ \out ->
+key person = PubKey . toShort . unsafeCreate 32 $ \out ->
   withKeyPair person $ \pair -> allocaBytes 64 $ \public -> do
     1 <- c_publicKey context public nullPtr pair
     1 <- c_writeKey context out public
@@ -84,13 +85,13 @@ idText e = let EventId bytes = e.eventId in toHex bytes
 
 -- | Sets the author, the ID and the signature.
 sign :: Person -> Event -> Event
-sign person draft = named {signature = Signature (unsafeCreate 64 writeSignature)}
+sign person draft = named {signature = Signature (toShort (unsafeCreate 64 writeSignature))}
   where
     owned = draft {author = key person}
     named = owned {eventId = computeId owned}
     EventId message = named.eventId
     writeSignature out =
-      withKeyPair person $ \pair -> unsafeUseAsCString message $ \messagePtr -> do
+      withKeyPair person $ \pair -> unsafeUseAsCString (fromShort message) $ \messagePtr -> do
         1 <- c_sign context out (castPtr messagePtr) pair nullPtr
         pure ()
 
