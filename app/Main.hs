@@ -7,7 +7,7 @@ import Network.Socket qualified as Socket
 import Network.WebSockets (makeListenSocket)
 import Nostr.Event (PubKey, readPubKey)
 import Nostr.Signature (selfTest)
-import Relay.Access (Config (..))
+import Relay.Config (newConfig)
 import Relay.Files (Problem (..), append, withFiles)
 import Relay.Hub (Relay, newRelay)
 import Relay.Server (serve)
@@ -60,12 +60,12 @@ run owner port folder = do
   case folder of
     Nothing -> do
       putStrLn "All events are gone when the relay stops. To save them, add --data FOLDER."
-      newRelay config (\_ _ -> pure ()) emptyStore >>= start
-    Just path -> handle (\(Problem text) -> die text) . withFiles putStrLn path owner $ \files store -> do
+      newRelay config (\_ _ _ -> pure ()) (emptyStore config) >>= start
+    Just path -> handle (\(Problem text) -> die text) . withFiles putStrLn path config $ \files store -> do
       putStrLn ("The relay saves the events in " ++ path ++ ". Events from before: " ++ show (size store))
       newRelay config (append files) store >>= start
   where
-    config = Config {owner = owner}
+    config = newConfig owner
     start :: Relay -> IO ()
     start relay = bracket listen Socket.close $ \listening -> do
       putStrLn ("The relay listens on ws://127.0.0.1:" ++ show port ++ ". Stop it with Ctrl+C.")

@@ -1,7 +1,6 @@
 -- | Who may write to this relay, and who may read from it.
 module Relay.Access
-  ( Config (..)
-  , File (..)
+  ( File (..)
   , Decision (..)
   , accept
   , isLimited
@@ -21,11 +20,8 @@ import Data.Text (Text)
 import Nostr.Event
 import Nostr.Filter
 import Nostr.Hex (toHex)
+import Relay.Config
 import Relay.Store
-
-newtype Config = Config
-  { owner :: PubKey -- the one person who may write everything
-  }
 
 -- | The owner's events and the events from others are in two files.
 data File = Mine | Inbox
@@ -46,6 +42,9 @@ accept config logins now store event = either id id $ do
   file <- chooseFile config store event
   when (file == Inbox && jsonSize event > maxFromOthers) $
     Left (Refuse "invalid: this relay takes at most 64 KiB for an event from others")
+  -- Without this limit, one event of 64 KiB with many short tags could push 1 MB of older events out of the inbox.
+  when (file == Inbox && tagRoom event > maxFromOthers) $
+    Left (Refuse "invalid: this relay takes at most 1024 strings in the tags of an event from others")
   when (event.kind == loginKind) $
     Left (Refuse "invalid: send a login event with AUTH")
   when (isProtected && Set.notMember event.author logins) $

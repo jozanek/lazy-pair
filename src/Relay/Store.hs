@@ -1,4 +1,7 @@
--- | All events in memory, with the rules for replacing (NIP-01) and deleting (NIP-09, NIP-59).
+{-# LANGUAGE DisambiguateRecordFields #-}
+
+-- | All events in memory, with the rules for replacing (NIP-01) and deleting (NIP-09, NIP-59),
+-- and with the size limit for the events from others.
 module Relay.Store
   ( Store
   , emptyStore
@@ -8,25 +11,41 @@ module Relay.Store
   , find
   , Obstacle (..)
   , obstacle
+  , tagRoom
+
+    -- * For the files
+  , inboxEvents
+  , usedRoom
+  , roomFor
+  , deletedByAuthors
+  , rememberDeleted
   ) where
 
+import Data.Foldable (toList)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (isJust, mapMaybe)
 import Data.Ord (Down (..))
+import Data.Sequence (Seq, ViewL (..), viewl, (|>))
+import Data.Sequence qualified as Seq
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Nostr.Event
 import Nostr.Filter
+import Relay.Config
 
 -- | The first three maps hold the same events, each for another kind of search.
 data Store = Store
-  { byId :: !(Map EventId Event)
+  { config :: !Config
+  , byId :: !(Map EventId Event)
   , byPosition :: !(Map Position Event)
   , newest :: !(Map Address Event)
-  , deletedIds :: !(Map EventId (Set PubKey)) -- who asked for the deletion
-  , deletedAddresses :: !(Map Address Int64) -- deleted up to this time
+  , arrivals :: !(Seq EventId) -- the events from others, oldest arrival first. Some can be deleted already.
+  , usedRoom :: !Int -- by the events from others, see 'roomFor'
+  , deletedIds :: !(Set EventId) -- the owner asked for the deletion
+  , deletedAddresses :: !(Map Address Int64) -- the owner deleted them up to this time
+  , deletedByAuthors :: !(Set EventId) -- events from others that were here, until their authors deleted them
   }
 
 -- | The order of NIP-01: newest first, and for the same time the lowest ID first.
@@ -35,8 +54,8 @@ type Position = (Down Int64, EventId)
 position :: Event -> Position
 position event = (Down event.createdAt, event.eventId)
 
-emptyStore :: Store
-emptyStore = Store Map.empty Map.empty Map.empty Map.empty Map.empty
+emptyStore :: Config -> Store
+emptyStore config = Store config Map.empty Map.empty Map.empty Seq.empty 0 Set.empty Map.empty Set.empty
 
 -- | The number of events.
 size :: Store -> Int
@@ -71,7 +90,9 @@ obstacle event store
 save :: Event -> Store -> Store
 save event store
   | kindClass event.kind == Ephemeral || isJust (obstacle event store) = store
-  | event.kind == 5 = applyDeletion event (insert event store)
+  -- The deletion comes before the insert. If the request needs room, its target can be the oldest event,
+  -- and the store must know that this event is deleted, not only gone.
+  | event.kind == 5 = insert event (applyDeletion event store)
   | otherwise = insert event (maybe store (`remove` store) (otherVersion event store))
 
 -- | The stored event with the same address. The store never has more than one.
@@ -80,53 +101,100 @@ otherVersion event store = address event >>= \a -> Map.lookup a store.newest
 
 insert :: Event -> Store -> Store
 insert event store =
-  store
-    { byId = Map.insert event.eventId event store.byId
-    , byPosition = Map.insert (position event) event store.byPosition
-    , newest = maybe id (`Map.insert` event) (address event) store.newest
-    }
+  makeRoom
+    store
+      { byId = Map.insert event.eventId event store.byId
+      , byPosition = Map.insert (position event) event store.byPosition
+      , newest = maybe id (`Map.insert` event) (address event) store.newest
+      , arrivals = if isFromOwner event store then store.arrivals else store.arrivals |> event.eventId
+      , usedRoom = store.usedRoom + roomFor event store
+      }
 
 remove :: Event -> Store -> Store
-remove event store =
-  store
-    { byId = Map.delete event.eventId store.byId
-    , byPosition = Map.delete (position event) store.byPosition
-    , newest = maybe id Map.delete (address event) store.newest
-    }
+remove event store
+  -- A request can name the same event twice, but its room is free only once.
+  | Map.notMember event.eventId store.byId = store
+  | otherwise =
+      store
+        { byId = Map.delete event.eventId store.byId
+        , byPosition = Map.delete (position event) store.byPosition
+        , newest = maybe id Map.delete (address event) store.newest
+        , usedRoom = store.usedRoom - roomFor event store
+        }
 
--- | Remembers what the request deletes, and removes the events that are already here.
--- A deleted event can still arrive later, for example from another relay.
+isFromOwner :: Event -> Store -> Bool
+isFromOwner event store = event.author == store.config.owner
+
+-- | How much room the event takes from the limit for others: the size of its line in the file,
+-- or 'tagRoom' if that is more.
+roomFor :: Event -> Store -> Int
+roomFor event store
+  | isFromOwner event store = 0
+  | otherwise = max (jsonSize event + 1) (tagRoom event)
+
+-- | A string in a tag needs about 100 bytes of memory, also when it has only one letter. So each string counts
+-- as 64 bytes. If not, a full inbox of events with many short tags could need 2 GB of memory.
+tagRoom :: Event -> Int
+tagRoom event = 64 * sum (map length event.tags)
+
+-- | Removes the oldest arrivals of others, until the rest needs at most 90 % of the space in the file.
+-- The other 10 % are for new lines. Without them, the relay would write the file again for each event.
+-- The time inside an event does not count here, because its author can choose it.
+makeRoom :: Store -> Store
+makeRoom store = case viewl store.arrivals of
+  oldest :< later
+    | store.usedRoom > store.config.maxInbox `div` 10 * 9 ->
+        makeRoom (maybe id remove (find oldest store) store) {arrivals = later}
+  _ -> store
+
+-- | The events from others in the order of arrival.
+inboxEvents :: Store -> [Event]
+inboxEvents store = mapMaybe (`find` store) (toList store.arrivals)
+
+-- | The room of all 'inboxEvents' together.
+usedRoom :: Store -> Int
+usedRoom store = store.usedRoom
+
+-- | The events from others that their authors deleted. The store knows them forever:
+-- the request can be gone one day, and then somebody can send the event again.
+deletedByAuthors :: Store -> [EventId]
+deletedByAuthors store = Set.toList store.deletedByAuthors
+
+rememberDeleted :: [EventId] -> Store -> Store
+rememberDeleted ids store = store {deletedByAuthors = Set.union (Set.fromList ids) store.deletedByAuthors}
+
+-- | Remembers what the request deletes, and removes the events that are here.
 applyDeletion :: Event -> Store -> Store
-applyDeletion request store = foldl' (flip remove) remembered (filter (`isDeleted` remembered) targets)
+applyDeletion request store
+  | isFromOwner request store = removeAll (filter (`isDeleted` remembered) targets) remembered
+  | otherwise = removeAll own (rememberDeleted (map (.eventId) own) store)
   where
+    removeAll events from = foldl' (flip remove) from events
     targetIds = mapMaybe readEventId (tagValues "e" request)
-    -- Only the author can delete an address, and the address contains the author.
-    targetAddresses =
-      [a | Just a@(Address _ owner _) <- map readAddress (tagValues "a" request), owner == request.author]
-    targets =
-      mapMaybe (`Map.lookup` store.byId) targetIds
-        ++ mapMaybe (`Map.lookup` store.newest) targetAddresses
+    here = mapMaybe (`find` store) targetIds
+
+    -- Others delete only what they signed and what is here. If the store remembered every ID that they name,
+    -- they could fill the memory with IDs that do not exist. They never have an event with an address here.
+    own = filter (\event -> event.author == request.author && event.kind /= 5) here
+
+    -- An event that the owner deleted can still arrive later, for example from another relay.
     remembered =
       store
-        { deletedIds =
-            Map.unionWith
-              Set.union
-              store.deletedIds
-              (Map.fromList [(target, Set.singleton request.author) | target <- targetIds])
+        { deletedIds = Set.union (Set.fromList targetIds) store.deletedIds
         , deletedAddresses =
-            Map.unionWith
-              max
-              store.deletedAddresses
-              (Map.fromList [(target, request.createdAt) | target <- targetAddresses])
+            Map.unionWith max store.deletedAddresses (Map.fromList [(target, request.createdAt) | target <- targetAddresses])
         }
+    targets = here ++ mapMaybe (`Map.lookup` store.newest) targetAddresses
+    -- Only the author can delete an address, and the address contains the author.
+    targetAddresses =
+      [a | Just a@(Address _ author _) <- map readAddress (tagValues "a" request), author == request.author]
 
 -- | A deletion request itself cannot be deleted.
 isDeleted :: Event -> Store -> Bool
-isDeleted event store = event.kind /= 5 && (deletedById || deletedByAddress)
+isDeleted event store = event.kind /= 5 && (byOwner || byAuthor || byAddress)
   where
-    deletedById = any (any (`elem` mayDelete) . Set.toList) (Map.lookup event.eventId store.deletedIds)
-    deletedByAddress = maybe False (event.createdAt <=) (address event >>= (`Map.lookup` store.deletedAddresses))
+    byOwner = Set.member event.eventId store.deletedIds && (isFromOwner event store || isEnvelopeForOwner)
+    byAuthor = Set.member event.eventId store.deletedByAuthors
+    byAddress = maybe False (event.createdAt <=) (address event >>= (`Map.lookup` store.deletedAddresses))
     -- A one-time key signs an envelope for a direct message, so its receiver may delete it.
-    mayDelete
-      | event.kind == 1059 = event.author : mapMaybe readPubKey (tagValues "p" event)
-      | otherwise = [event.author]
+    isEnvelopeForOwner = event.kind == 1059 && store.config.owner `elem` mapMaybe readPubKey (tagValues "p" event)

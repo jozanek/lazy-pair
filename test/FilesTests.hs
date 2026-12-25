@@ -21,13 +21,14 @@ import Nostr.Event
 import Nostr.Message
 import People
 import Relay.Access
+import Relay.Config
 import Relay.Files
 import Relay.Hub
 import Relay.Store
-import System.Directory (createDirectory, getTemporaryDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectory, getTemporaryDirectory, removeDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix (fileMode, getFileStatus)
+import System.Posix (FileMode, fileMode, fileSize, getFileStatus)
 import System.Posix.Resource
 import System.Posix.Signals (Handler (Ignore), fileSizeLimitExceeded, installHandler)
 import System.Posix.Temp (mkdtemp)
@@ -53,6 +54,13 @@ filesTests = do
       , finishesForLeavingClient
       , survivesFailure
       , hidesFiles
+      , cleansFullInbox
+      , cleansShortTags
+      , keepsDeletedAway
+      , survivesFailedCleanup
+      , forgetsRefusedRequest
+      , savesDeletedIdsFirst
+      , cleansWithoutTerminal
       ]
   pure [("Files", alone ++ concat together)]
 
@@ -199,11 +207,13 @@ stopsAtDamage folder = do
 
 stopsForOtherOwner :: FilePath -> IO [Test]
 stopsForOtherOwner folder = do
-  _ <- session folder $ \relay _ -> publish relay (event alice 1 1 [] "note")
-  problem <- problemOf (withFiles (const (pure ())) folder (key bob) (\_ _ -> pure ()))
+  -- At first, the folder has only a reply from Bob, and then also a note from Alice.
+  problems <- forM [event bob 1 1 [to alice] "reply", event alice 1 1 [] "note"] $ \e -> do
+    _ <- session folder $ \relay _ -> publish relay e
+    problemOf (withFiles (const (pure ())) folder (newConfig (key bob)) (\_ _ -> pure ()))
   pure
-    [ equal "the relay does not start with the files of another owner" problem $
-        mine folder ++ " belongs to another key. Check the key and the folder."
+    [ equal "the relay does not start with the files of another owner" problems $
+        map (++ " belongs to another key. Check the key and the folder.") [inbox folder, mine folder]
     ]
 
 -- | The lock works between two programs, so this starts the real one. As long as the new process runs,
@@ -232,15 +242,16 @@ explainsBadFolder folder = do
 undoesHalfWrite :: FilePath -> IO [Test]
 undoesHalfWrite folder = do
   _ <- installHandler fileSizeLimitExceeded Ignore Nothing
-  withFiles (const (pure ())) folder (key alice) $ \files _ -> do
-    append files Mine one
+  withFiles (const (pure ())) folder config $ \files store -> do
+    let add e = append files Mine e store
+    add one
     before <- B.readFile (mine folder)
     limits <- getResourceLimit ResourceFileSize
     let limited = limits {softLimit = ResourceLimit (fromIntegral (B.length before) + 100)}
     failed <- bracket_ (setResourceLimit ResourceFileSize limited) (setResourceLimit ResourceFileSize limits) $
-      try @IOException (append files Mine two)
+      try @IOException (add two)
     after <- B.readFile (mine folder)
-    append files Mine three
+    add three
     ids <- idsIn (mine folder)
     pure
       [ check "a write that fails in the middle of a line is an error" (isLeft failed)
@@ -256,7 +267,7 @@ undoesHalfWrite folder = do
 finishesForLeavingClient :: FilePath -> IO [Test]
 finishesForLeavingClient _ = do
   saving <- newEmptyMVar
-  relay <- newRelay config (\_ _ -> putMVar saving () >> uninterruptibleMask_ (threadDelay 50000)) emptyStore
+  relay <- newRelay config (\_ _ _ -> putMVar saving () >> uninterruptibleMask_ (threadDelay 50000)) (emptyStore config)
   withAsync (publish relay note) $ \client -> takeMVar saving >> cancel client
   reader <- connect relay
   stored <- ask relay reader (toJSON [String "REQ", "a", object []])
@@ -268,8 +279,8 @@ finishesForLeavingClient _ = do
 survivesFailure :: FilePath -> IO [Test]
 survivesFailure _ = do
   isFull <- newIORef True
-  let keep _ _ = readIORef isFull >>= \full -> when full (ioError (userError "a test, not a real problem"))
-  relay <- newRelay config keep emptyStore
+  let keep _ _ _ = readIORef isFull >>= \full -> when full (ioError (userError "a test, not a real problem"))
+  relay <- newRelay config keep (emptyStore config)
   reader <- connect relay
   _ <- ask relay reader (toJSON [String "REQ", "live", object []])
   refused <- publish relay note
@@ -288,7 +299,7 @@ survivesFailure _ = do
 
 hidesFiles :: FilePath -> IO [Test]
 hidesFiles folder = do
-  let modes = mapM (fmap ((.&. 0o777) . fileMode) . getFileStatus) [mine folder, inbox folder]
+  let modes = mapM modeOf [mine folder, inbox folder]
   _ <- session folder $ \relay _ -> mapM_ (publish relay) mistakeAndRequest
   new <- modes
   (_, said) <- session folder (\_ _ -> pure ())
@@ -298,24 +309,170 @@ hidesFiles folder = do
     , equal "also after a cleanup" (cleaned, length said) ([0o600, 0o600], 1)
     ]
 
+-- | The file has room for 20 replies. When it is full, the newest 18 stay.
+cleansFullInbox :: FilePath -> IO [Test]
+cleansFullInbox folder = do
+  ((sizes, live), said) <- sessionWith small folder $ \relay _ -> do
+    sizes <- forM replies $ \e -> publish relay e >> fromIntegral . fileSize <$> getFileStatus (inbox folder)
+    (,) sizes <$> everything relay
+  ids <- idsIn (inbox folder)
+  mode <- modeOf (inbox folder)
+  (later, _) <- sessionWith small folder $ \relay _ -> everything relay
+  pure
+    [ equal "the file is never bigger than its limit, and the relay does not clean it for each event" sizes $
+        map (* lineSize) ([1 .. 20] ++ concat (replicate 10 [18, 19, 20]))
+    , equal "the relay says so each time" (length said) 10
+    , equal "the newest arrivals stay in memory, no matter which time they have" live (map idText (drop 32 replies))
+    , equal "the file has them in the order of arrival" (drop 2 ids) (map idText (drop 32 replies))
+    , equal "only the user can read the new file" mode 0o600
+    , equal "a restart changes nothing" later live
+    ]
+  where
+    replies = take 50 smallReplies
+
+-- | The memory has room for 10 of these events, and the newest 9 stay when it is full. In the file, they are small.
+-- But the next start reads the whole file, so it may have only 20 of them.
+cleansShortTags :: FilePath -> IO [Test]
+cleansShortTags folder = do
+  (before, _) <- linesAfterEach (take 40 events)
+  (after, _) <- linesAfterEach (drop 40 events)
+  pure
+    [ equal "many events with short tags do not stay in the file for long" before ([1 .. 20] ++ [9 .. 20] ++ [9 .. 16])
+    , equal "also after a restart" after ([10 .. 20] ++ [9])
+    ]
+  where
+    linesAfterEach new = sessionWith settings folder $ \relay _ ->
+      forM new $ \e -> publish relay e >> length <$> idsIn (inbox folder)
+    events = [event bob 1 n (to alice : replicate 100 ["a"]) "" | n <- [1 .. 52]]
+    -- Each event has 102 strings, and each string counts as 64 bytes.
+    settings = config {maxInbox = 10 * 102 * 64}
+
+-- | Bob deletes his reply. Later, neither the reply nor his request is in the file.
+keepsDeletedAway :: FilePath -> IO [Test]
+keepsDeletedAway folder = do
+  (first, _) <- sessionWith small folder $ \relay _ -> do
+    mapM_ (publish relay) (bad : request : smallReplies)
+    publish relay bad
+  ids <- idsIn (inbox folder)
+  mode <- modeOf (folder </> "deleted.jsonl")
+  (later, _) <- sessionWith small folder $ \relay _ -> publish relay bad
+  (last', _) <- sessionWith small folder $ \relay _ -> publish relay bad
+  pure
+    [ check "the deleted reply and its request are not in the file any more" (all ((`notElem` ids) . idText) [bad, request])
+    , equal "the relay still refuses the reply, also after two restarts" [first, later, last'] (replicate 3 [blocked])
+    , equal "only the user can read the file with the deleted IDs" mode 0o600
+    ]
+  where
+    bad = event bob 1 1 [to alice] "a bad reply"
+    request = event bob 5 2 [deletes bad] ""
+    blocked = Answer bad.eventId False "blocked: this event was deleted"
+
+survivesFailedCleanup :: FilePath -> IO [Test]
+survivesFailedCleanup folder = do
+  ((refused, during, unchanged, accepted), _) <- sessionWith small folder $ \relay _ -> do
+    mapM_ (publish relay) (take 20 smallReplies)
+    before <- B.readFile (inbox folder)
+    (refused, during) <- cannotReplace (inbox folder) ((,) <$> publish relay next <*> everything relay)
+    after <- B.readFile (inbox folder)
+    accepted <- publish relay next
+    pure (refused, length during, after == before, accepted)
+  ids <- idsIn (inbox folder)
+  pure
+    [ equal "if the cleanup fails, the relay refuses the event" refused [Answer next.eventId False "error: the relay could not save this event"]
+    , equal "nothing else changes" (during, unchanged) (18, True)
+    , equal "the relay takes the event when the cleanup works again" accepted [Answer next.eventId True ""]
+    , equal "then the event is in the file" (length ids, last ids) (18, idText next)
+    ]
+  where
+    next = smallReply 21
+
+-- | The author hears that the request failed, so it must not have an effect later.
+forgetsRefusedRequest :: FilePath -> IO [Test]
+forgetsRefusedRequest folder = do
+  (refused, _) <- sessionWith small folder $ \relay _ -> do
+    mapM_ (publish relay) (take 20 smallReplies)
+    cannotReplace (inbox folder) (publish relay request)
+  (later, _) <- sessionWith small folder $ \relay _ -> everything relay
+  pure
+    [ equal "if the cleanup fails, the relay also refuses a deletion request" refused [Answer request.eventId False "error: the relay could not save this event"]
+    , check "the event of a refused request is still there after a restart" (idText target `elem` later)
+    ]
+  where
+    target = smallReply 20
+    request = event bob 5 1 [deletes target] ""
+
+-- | If the relay cannot save the IDs of deleted events, their requests must stay in the inbox.
+savesDeletedIdsFirst :: FilePath -> IO [Test]
+savesDeletedIdsFirst folder = do
+  (unchanged, _) <- cannotReplace (folder </> "deleted.jsonl") . sessionWith small folder $ \relay _ -> do
+    mapM_ (publish relay) (bad : event bob 5 2 [deletes bad] "" : take 17 smallReplies)
+    before <- B.readFile (inbox folder)
+    mapM_ (publish relay) (drop 17 smallReplies)
+    after <- B.readFile (inbox folder)
+    pure (before `B.isPrefixOf` after)
+  pure [check "the relay removes no request before it saved the IDs of the deleted events" unchanged]
+  where
+    bad = event bob 1 1 [to alice] "a bad reply"
+
+-- | For example, the output of the relay goes to a program that does not run any more.
+cleansWithoutTerminal :: FilePath -> IO [Test]
+cleansWithoutTerminal folder = do
+  answers <- withFiles (\_ -> ioError (userError "a test, not a real problem")) folder small $ \files store -> do
+    relay <- newRelay small (append files) store
+    concat <$> mapM (publish relay) (take 25 smallReplies)
+  pure [equal "the relay takes the event after a cleanup, also if it cannot tell its owner" [accepted | Answer _ accepted _ <- answers] (replicate 25 True)]
+
 -- * Helpers
 
 config :: Config
-config = Config {owner = key alice}
+config = newConfig (key alice)
+
+-- | The inbox has room for 20 of the 'smallReplies'.
+small :: Config
+small = config {maxInbox = 20 * lineSize}
+
+-- | They all have the same size. The later a reply arrives, the older is its time.
+smallReplies :: [Event]
+smallReplies = map smallReply [1 .. 60]
+
+smallReply :: Int -> Event
+smallReply n = event bob 1 (9000 - fromIntegral n) [to alice] "reply"
+
+lineSize :: Int
+lineSize = jsonSize (smallReply 1) + 1
 
 mine, inbox :: FilePath -> FilePath
 mine folder = folder </> "mine.jsonl"
 inbox folder = folder </> "inbox.jsonl"
+
+-- | To replace a file, the relay writes a new one first. Here, a folder has the name of that new file.
+cannotReplace :: FilePath -> IO a -> IO a
+cannotReplace path = bracket_ (createDirectory new) (removeDirectory new)
+  where
+    new = path ++ ".new"
+
+modeOf :: FilePath -> IO FileMode
+modeOf path = (.&. 0o777) . fileMode <$> getFileStatus path
+
+-- | The IDs of all stored events, newest first.
+everything :: Relay -> IO [Text]
+everything relay = do
+  reader <- connect relay
+  messages <- ask relay reader (toJSON [String "REQ", "a", object []])
+  pure [idText e | Found _ e <- messages]
 
 withFolder :: (FilePath -> IO a) -> IO a
 withFolder = bracket (getTemporaryDirectory >>= \folder -> mkdtemp (folder </> "lazy-pair-")) removeDirectoryRecursive
 
 -- | From one start to the next stop. Also returns what the relay told its owner.
 session :: FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
-session folder use = do
+session = sessionWith config
+
+sessionWith :: Config -> FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
+sessionWith settings folder use = do
   said <- newIORef []
-  result <- withFiles (\line -> modifyIORef said (line :)) folder (key alice) $ \files store -> do
-    relay <- newRelay config (append files) store
+  result <- withFiles (\line -> modifyIORef said (line :)) folder settings $ \files store -> do
+    relay <- newRelay settings (append files) store
     use relay store
   (,) result <$> readIORef said
 

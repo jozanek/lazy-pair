@@ -29,12 +29,13 @@ import Nostr.Event
 import Nostr.Filter
 import Nostr.Message
 import Relay.Access
+import Relay.Config
 import Relay.Store
 import System.IO (hPutStrLn, stderr)
 
 data Relay = Relay
   { config :: !Config
-  , keep :: !(File -> Event -> IO ())
+  , keep :: !(File -> Event -> Store -> IO ())
   , store :: !(TVar Store)
   , clients :: !(TVar (Map Unique Client))
   , writing :: !(MVar ()) -- held by the one client that publishes at this moment
@@ -59,8 +60,9 @@ maxStored :: Int
 maxStored = 500
 
 -- | @newRelay config keep store@ starts with the events of this store. It calls @keep@ for each new event,
--- before it tells anybody about the event. If @keep@ throws an 'IOException', the relay does not take the event.
-newRelay :: Config -> (File -> Event -> IO ()) -> Store -> IO Relay
+-- before it tells anybody about the event. The store that @keep@ gets has this event already.
+-- If @keep@ throws an 'IOException', the relay does not take the event.
+newRelay :: Config -> (File -> Event -> Store -> IO ()) -> Store -> IO Relay
 newRelay config keep store = Relay config keep <$> newTVarIO store <*> newTVarIO Map.empty <*> newMVar ()
 
 connect :: Relay -> IO Client
@@ -121,11 +123,12 @@ publish relay event client = withMVar relay.writing $ \_ -> do
   decision <- evaluate (accept relay.config loggedIn now current event)
   case decision of
     SaveTo file -> do
+      let new = save event current
       -- If this client leaves now, its thread ends. With 'mask_' it does not end between file and memory.
       saved <- try . mask_ $ do
-        relay.keep file event
+        relay.keep file event new
         atomically $ do
-          writeTVar relay.store $! save event current
+          writeTVar relay.store $! new
           sendToReaders relay event
       case saved of
         Right () -> pure (Answer event.eventId True "")

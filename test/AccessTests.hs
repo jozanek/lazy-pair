@@ -9,6 +9,7 @@ import Data.Text qualified as T
 import Nostr.Event
 import People
 import Relay.Access
+import Relay.Config
 import Relay.Store
 
 -- | Alice owns the relay. The argument is a real envelope from NIP-17.
@@ -19,7 +20,7 @@ now :: Num a => a
 now = 1700000000
 
 relay :: Config
-relay = Config {owner = key alice}
+relay = newConfig (key alice)
 
 nobody :: Set PubKey
 nobody = Set.empty
@@ -38,7 +39,7 @@ writeTests example =
     , refused "blocked" "a relay list that names the owner" (toAlice 10002)
     , refused "blocked" "a short-lived event from others" (toAlice 20001)
     , equal "the owner's short-lived event is only forwarded" (decide (by alice 20001)) ForwardOnly
-    , equal "a real envelope from NIP-17 goes to the inbox" (accept forExample nobody example.createdAt emptyStore example) (SaveTo Inbox)
+    , equal "a real envelope from NIP-17 goes to the inbox" (accept forExample nobody example.createdAt (emptyStore forExample) example) (SaveTo Inbox)
     , equal "others delete their own reply" (decideWith [reply] (event bob 5 now [deletes reply] "")) (SaveTo Inbox)
     , refusedWith [reply] "blocked" "others delete the reply of somebody else" (event carol 5 now [deletes reply] "")
     , refusedWith [note] "blocked" "others delete the owner's note" (event bob 5 now [deletes note] "")
@@ -53,9 +54,9 @@ writeTests example =
     , refused "invalid" "a false author" (withNewId (by bob 1) {author = key alice})
     , refused "invalid" "a login event" (by alice 22242)
     , refused "auth-required" "a protected event without a login" protected
-    , equal "a protected event from its author" (accept relay (Set.singleton (key alice)) now emptyStore protected) (SaveTo Mine)
+    , equal "a protected event from its author" (accept relay (Set.singleton (key alice)) now (emptyStore relay) protected) (SaveTo Mine)
     , check "refused: a protected event from somebody else" $
-        "auth-required" `startsRefusal` accept relay (Set.singleton (key bob)) now emptyStore protected
+        "auth-required" `startsRefusal` accept relay (Set.singleton (key bob)) now (emptyStore relay) protected
     ]
   )
   where
@@ -66,20 +67,25 @@ writeTests example =
     protected = event alice 1 now [["-"]] ""
     withNewId e = e {eventId = computeId e}
     decide = decideWith []
-    decideWith stored = accept relay nobody now (foldl (flip save) emptyStore stored)
+    decideWith stored = accept relay nobody now (foldl (flip save) (emptyStore relay) stored)
     refused = refusedWith []
     refusedWith stored prefix name e = check ("refused: " ++ name) (prefix `startsRefusal` decideWith stored e)
     startsRefusal prefix decision = case decision of
       Refuse text -> (prefix <> ": ") `T.isPrefixOf` text
       _ -> False
-    forExample = Config {owner = maybe (error "no receiver") id (readPubKey (T.concat (tagValues "p" example)))}
+    forExample = newConfig (maybe (error "no receiver") id (readPubKey (T.concat (tagValues "p" example))))
 
 limitTests :: (String, [Test])
 limitTests =
   ( "Limits for others"
   , [ equal "an event of 64 KiB is fine" (decide (reply 65536)) (SaveTo Inbox)
     , equal "one byte more is refused" (decide (reply 65537)) (Refuse "invalid: this relay takes at most 64 KiB for an event from others")
-    , equal "the owner can send more" (decide (event alice 3 now [] (T.replicate 300000 "a"))) (SaveTo Mine)
+    , equal "1024 strings in the tags are fine" (decide (withStrings bob 1024)) (SaveTo Inbox)
+    , equal "one string more is refused, also in a small event" (decide (withStrings bob 1025)) $
+        Refuse "invalid: this relay takes at most 1024 strings in the tags of an event from others"
+    , equal "a reply can name 500 people" (decide (event bob 1 now (replicate 500 (to alice)) "")) (SaveTo Inbox)
+    , equal "the owner can send more" (map decide [event alice 3 now [] (T.replicate 300000 "a"), withStrings alice 5000]) $
+        replicate 2 (SaveTo Mine)
     , equal "events from others have a limit in time" (isLimited relay nobody (reply 1000)) True
     , equal "the owner's events have none" (isLimited relay nobody note) False
     , equal "the owner's key without the owner's signature does not help" (isLimited relay nobody note {content = "changed"}) True
@@ -91,11 +97,13 @@ limitTests =
     ]
   )
   where
-    decide = accept relay nobody now emptyStore
+    decide = accept relay nobody now (emptyStore relay)
     inTime = snd . mapAccumL (\earlier time -> maybe (earlier, False) (,True) (countEvent time earlier)) []
     note = event alice 1 now [] ""
     -- A reply that has exactly this many bytes as JSON.
     reply bytes = event bob 1 now [to alice] (T.replicate (bytes - jsonSize (event bob 1 now [to alice] "")) "a")
+    -- The first tag has two strings, and the second one has all the others.
+    withStrings person count = event person 1 now [to alice, replicate (count - 2) "a"] ""
 
 readTests :: (String, [Test])
 readTests =
@@ -116,6 +124,6 @@ readTests =
   where
     int = id :: Int -> Int
     envelope = event bob 1059 3 [to alice] "envelope"
-    store = foldr save emptyStore [event alice 1 1 [] "note", event bob 1 2 [to alice] "reply", envelope]
+    store = foldr save (emptyStore relay) [event alice 1 1 [] "note", event bob 1 2 [to alice] "reply", envelope]
     search logins filters = map (.content) (query (canRead relay logins) (map wants filters) store)
     answer logins = fmap (T.takeWhile (/= ':')) . refuseRequest relay logins . map wants

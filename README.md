@@ -11,7 +11,7 @@ Your relay, your rules:
 
 It runs, but only on your own computer. With `--data FOLDER`, it keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
 
-It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login, and strangers can still fill the disk.
+It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limit for the number of connections.
 
 ## Run
 
@@ -35,9 +35,10 @@ Use a folder outside of this repository. The files have messages from other peop
 | --- | --- |
 | `mine.jsonl` | Your events |
 | `inbox.jsonl` | Replies and messages from others |
+| `deleted.jsonl` | The IDs of events that others sent and deleted later |
 | `lock` | Empty. It stops a second relay from using the same folder |
 
-Each line is one event in JSON, in the order of arrival. For a backup, copy the folder.
+In the first two files, each line is one event in JSON, in the order of arrival. For a backup, copy the folder.
 
 - **Your events:** when a client gets `OK`, the event is on the disk. A power loss does not lose it.
 - **Events from others:** the system writes them to the disk a bit later. A power loss can lose the last ones, a crash of the relay cannot. This is also true for your own copies of the direct messages that you send. A one-time key signs each copy, so the relay cannot see that it is from you, and puts it into `inbox.jsonl`.
@@ -46,6 +47,9 @@ Each line is one event in JSON, in the order of arrival. For a backup, copy the 
   - To use an old version again, sign it with a new time, for example with `nak event --ts NEW_TIME`.
   - An old version with private data also stays, until you delete it by its ID. If you delete the address, all versions go.
   - If you delete the newest version by its ID, publish a new one before you start the relay again. If not, the older versions go too.
+- **`inbox.jsonl` never has more than 100 MB.** The relay keeps the newest 90 MB of events from others, and the oldest arrivals go first. When the file has 100 MB, or at the next start, the relay writes it again without the events that are gone. It does not look at the time inside an event, because its author can choose that time. An event with very many short tags counts more than its size, because it needs more memory. If there are many such events, the relay writes the file again before it has 100 MB, so that the next start stays fast.
+- **The limit does not count for `mine.jsonl`.** But it counts for your own copies of the direct messages that you send, because they are in `inbox.jsonl`. If the inbox is full, the oldest of them go too.
+- **A deleted event does not come back**, also when the request that deleted it is gone from `inbox.jsonl`. For this, the relay keeps its ID in `deleted.jsonl`. This file has no size limit, and the relay also keeps the IDs in memory. But each line needs one real event that was here.
 - **After a crash**, the last line can be incomplete. The relay removes it at the next start.
 - **If another line is damaged**, the relay does not start. It tells you the number of the line and does not change this file.
 
@@ -81,7 +85,8 @@ The first note appears in the second terminal. The relay refuses the second one.
 | `Nostr.Message` | The messages between client and relay |
 | `Nostr.Signature` | The signature check, done by the C library libsecp256k1 |
 | `Nostr.Hex` | Lowercase hex text |
-| `Relay.Store` | All events in memory: search, newer versions, deletions |
+| `Relay.Config` | The owner's key and the size of the inbox |
+| `Relay.Store` | All events in memory: search, newer versions, deletions, the limit of the inbox |
 | `Relay.Access` | Who may write, how much, and who may read |
 | `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
@@ -104,7 +109,10 @@ These limits are only for events from others:
 | What | Limit |
 | --- | --- |
 | Size of one event | 64 KiB |
+| Strings in the tags of one event | 1024. A reply can name about 500 people, or fewer if its tags have more than two strings |
 | Events for each connection | 30 in a minute |
+| All stored events together | 90 MB, then the oldest arrivals go |
+| Deletion requests | They count only for events of the same author that are here |
 
 The relay has no login yet, so it cannot know which connection is yours. If you copy replies from another relay to this one, the limit of 30 in a minute counts for you too.
 
