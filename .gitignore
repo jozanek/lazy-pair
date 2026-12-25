@@ -1,1 +1,4 @@
 dist-newstyle/
+# The files of a running relay. They have messages from other people.
+*.jsonl*
+!test/*.jsonl

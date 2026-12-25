@@ -13,7 +13,6 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
-import Data.Maybe (isJust)
 import Foreign.C (CInt (..), throwErrnoIfMinus1Retry_)
 import GHC.IO.Handle.Lock (LockMode (..), hTryLock)
 import Nostr.Event
@@ -40,7 +39,7 @@ instance Exception Problem where displayException (Problem text) = text
 foreign import ccall safe "lazy_pair_sync" c_sync :: CInt -> IO CInt
 
 -- | @withFiles say folder owner use@ reads both files, and keeps them open while @use@ runs.
--- It repairs the end of a file after a crash, and it removes old versions and deleted events.
+-- It repairs the end of a file after a crash, and it removes deleted events.
 -- @say@ gets a line of text for each change.
 withFiles :: (String -> IO ()) -> FilePath -> PubKey -> (Files -> Store -> IO a) -> IO a
 withFiles say folder owner use = bracket (lockFolder folder) hClose $ \_ -> do
@@ -99,7 +98,10 @@ load say path = do
         throwIO . Problem $
           "Line " ++ show number ++ " of " ++ path ++ " is damaged: " ++ reason ++ "\nRepair or remove this line, then start again."
 
--- | Removes the events that are not in the store any more. The others keep their order.
+-- | Removes deleted events. The others keep their order. Old versions stay, because an app can overwrite
+-- a follow list by mistake. But if the newest version is deleted, the older ones go too.
+-- If they stayed, one of them would be the newest at the next start.
+--
 -- After a crash or an error, the path has the complete old file or the complete new one.
 -- So the relay can also start when this fails, for example because the disk is full.
 clean :: (String -> IO ()) -> FilePath -> [Event] -> Store -> IO ()
@@ -112,15 +114,16 @@ clean say path events store = when (removed > 0) $ do
       say ("Could not remove " ++ description ++ ": " ++ displayException (problem :: IOException))
   where
     replace = do
+      -- The owner can change the mode, for example to let a backup user read the file.
       mode <- Posix.fileMode <$> Posix.getFileStatus path
       bracket (Posix.createFile new 0o600) Posix.closeFd $ \fd -> do
         Posix.setFdMode fd mode
         forM_ kept (writeAll fd . toLine)
         sync fd
       renameFile new path
-    description = show removed ++ " old or deleted events from " ++ path
+    description = show removed ++ " deleted events or older versions of them from " ++ path
     new = path ++ ".new"
-    kept = filter (\event -> isJust (find event.eventId store)) events
+    kept = filter (\event -> obstacle event store `elem` [Just AlreadyStored, Just Outdated]) events
     removed = length events - length kept
 
 toLine :: Event -> ByteString
