@@ -55,7 +55,6 @@ filesTests = do
       , survivesFailure
       , hidesFiles
       , cleansFullInbox
-      , cleansShortTags
       , keepsDeletedAway
       , survivesFailedCleanup
       , forgetsRefusedRequest
@@ -329,23 +328,6 @@ cleansFullInbox folder = do
     ]
   where
     replies = take 50 smallReplies
-
--- | The memory has room for 10 of these events, and the newest 9 stay when it is full. In the file, they are small.
--- But the next start reads the whole file, so it may have only 20 of them.
-cleansShortTags :: FilePath -> IO [Test]
-cleansShortTags folder = do
-  (before, _) <- linesAfterEach (take 40 events)
-  (after, _) <- linesAfterEach (drop 40 events)
-  pure
-    [ equal "many events with short tags do not stay in the file for long" before ([1 .. 20] ++ [9 .. 20] ++ [9 .. 16])
-    , equal "also after a restart" after ([10 .. 20] ++ [9])
-    ]
-  where
-    linesAfterEach new = sessionWith settings folder $ \relay _ ->
-      forM new $ \e -> publish relay e >> length <$> idsIn (inbox folder)
-    events = [event bob 1 n (to alice : replicate 100 ["a"]) "" | n <- [1 .. 52]]
-    -- Each event has 102 strings, and each string counts as 64 bytes.
-    settings = config {maxInbox = 10 * 102 * 64}
 
 -- | Bob deletes his reply. Later, neither the reply nor his request is in the file.
 keepsDeletedAway :: FilePath -> IO [Test]

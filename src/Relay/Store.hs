@@ -15,8 +15,6 @@ module Relay.Store
 
     -- * For the files
   , inboxEvents
-  , usedRoom
-  , roomFor
   , deletedByAuthors
   , rememberDeleted
   ) where
@@ -150,10 +148,6 @@ makeRoom store = case viewl store.arrivals of
 -- | The events from others in the order of arrival.
 inboxEvents :: Store -> [Event]
 inboxEvents store = mapMaybe (`find` store) (toList store.arrivals)
-
--- | The room of all 'inboxEvents' together.
-usedRoom :: Store -> Int
-usedRoom store = store.usedRoom
 
 -- | The events from others that their authors deleted. The store knows them forever:
 -- the request can be gone one day, and then somebody can send the event again.
