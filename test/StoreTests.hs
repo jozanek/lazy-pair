@@ -7,13 +7,14 @@ import Data.List (nub, permutations, sort)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Nostr.Event
+import Nostr.Filter
 import People
 import Relay.Config
 import Relay.Store
 
 -- | Alice owns the relay.
 storeTests :: [(String, [Test])]
-storeTests = [searchTests, replaceTests, deleteTests, limitTests]
+storeTests = [searchTests, compareTests, replaceTests, deleteTests, limitTests]
 
 -- | Saves the events in this order. The answer is the content of all stored events, newest first.
 contents :: [Event] -> [Text]
@@ -53,6 +54,60 @@ searchTests =
     twins = [event alice 1 5 [] text | text <- ["a", "b", "c", "d", "e"]]
     sameTime = query (const True) [wants []] (saveAll twins)
     visible = query (\e -> e.content /= "3") [wants ["limit" .= number 1]] (saveAll numbers)
+
+-- | The store looks up some events by their ID or address. Its answers must be the same as the answers
+-- of a simple search that reads all events. This compares them for each combination of the conditions below.
+compareTests :: (String, [Test])
+compareTests =
+  ( "The same answers as a simple search"
+  , [equal name (take 1 (differences (foldl (flip save) (emptyStore config) events))) [] | (name, config, events) <- stores]
+  )
+  where
+    differences store =
+      [ (reader, filters)
+      | let everything = query (const True) [wants []] store
+      , (reader, mayRead) <- readers
+      , filters <- requests
+      , query mayRead filters store /= simpleSearch mayRead filters everything
+      ]
+    simpleSearch mayRead filters everything = [e | e <- everything, any (elem e) answers]
+      where
+        answers = [maybe id take wanted.limit [e | e <- everything, matches wanted e, mayRead e] | wanted <- filters]
+
+    readers :: [(String, Event -> Bool)]
+    readers = [("the owner", const True), ("a stranger", \e -> e.kind /= 1059)]
+    -- Each filter alone, and each one together with a very different one.
+    requests = map pure oneFilter ++ zipWith (\one other -> [one, other]) oneFilter (drop 1234 oneFilter)
+    oneFilter =
+      [ wants (concat [ids, authors, kinds, tag, time, limit])
+      | ids <- [] : map (\events -> ["ids" .= map idText events]) [[], [note], [profile], [article, envelope, note, sameTime, unknown], take 40 many]
+      , authors <- [] : map (\people -> ["authors" .= map keyText people]) [[], [alice], [carol, bob]]
+      , kinds <- [] : map (\numbers -> ["kinds" .= map number numbers]) [[], [0], [0, 3, 10002], [30023], [0, 30023], [0, 1], [0, 20000]]
+      , tag <- [[], ["#d" .= ["5" :: Text]]]
+      , time <- [[], ["since" .= number 28], ["until" .= number 28]]
+      , limit <- [[], ["limit" .= number 0], ["limit" .= number 1], ["limit" .= number 3]]
+      ]
+    note = new alice 1 28
+    sameTime = new bob 1 28
+    profile = new bob 0 30
+    article = new carol 30023 25
+    envelope = new bob 1059 28
+    unknown = new carol 1 99
+
+    normal = newConfig (key alice)
+    stores =
+      [ ("an empty store", normal, [])
+      , ("a few events", normal, [note, profile, article, envelope])
+      , ("many events, oldest first", normal, many)
+      , ("many events, newest first", normal, reverse many)
+      , ("many events and deletions", normal, many ++ deletions)
+      , ("a full inbox", normal {maxInbox = 30000}, many ++ deletions)
+      ]
+    -- At each time, there are 18 events. With fewer than 100 events, the store would never look up five IDs,
+    -- because it is faster to read all events then.
+    many =[new person kind time | time <- [1 .. 30], person <- [alice, bob, carol], kind <- [0, 1, 3, 1059, 10002, 30023]]
+    new person kind time = event person kind time [["d", T.pack (show (time `mod` 10))]] (T.pack (show time))
+    deletions = [event person 5 31 [deletes (new person kind time) | kind <- [0, 1, 30023], time <- [25, 30]] "" | person <- [alice, bob]]
 
 replaceTests :: (String, [Test])
 replaceTests =

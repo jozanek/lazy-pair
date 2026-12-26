@@ -71,7 +71,33 @@ query mayRead filters store = Map.elems (Map.unions (map answer filters))
   where
     answer wanted =
       Map.fromDistinctAscList . maybe id take wanted.limit $
-        filter (\(_, event) -> matches wanted event && mayRead event) (Map.toAscList store.byPosition)
+        filter (\(_, event) -> matches wanted event && mayRead event) (Map.toAscList (candidates wanted store))
+
+-- | All stored events that can match the filter, and maybe others too. If the filter names a few events
+-- by their ID or address, the store looks them up. If not, these are all events.
+candidates :: Filter -> Store -> Map Position Event
+candidates wanted store
+  | Just ids <- wanted.ids
+  , areFew (Set.size ids) =
+      inOrder (mapMaybe (`find` store) (toList ids))
+  -- The address of an addressable event also has a "d" tag, so author and kind are not enough to look it up.
+  | Just authors <- wanted.authors
+  , Just kinds <- wanted.kinds
+  , all ((== Replaceable) . kindClass) kinds
+  , areFew (Set.size authors * Set.size kinds) =
+      inOrder (mapMaybe (`Map.lookup` store.newest) [Address kind author "" | kind <- toList kinds, author <- toList authors])
+  | otherwise = store.byPosition
+  where
+    inOrder events = Map.fromList [(position event, event) | event <- events]
+    -- To look up one event takes less time than to read 20 events in order (measured with 100,000 events).
+    areFew count = 20 * count <= eventsToRead count
+    -- If the filter names more events than its limit, reading in order can end early.
+    eventsToRead count = case wanted.limit of
+      Just most | most < count -> size store * most `div` count
+      _ -> size store
+
+-- If GHC copies this function into 'query', a search that reads all events needs 27 % more instructions.
+{-# NOINLINE candidates #-}
 
 -- | Why the store does not take an event.
 data Obstacle = AlreadyStored | Deleted | Outdated
