@@ -4,15 +4,18 @@ module ServerTests (serverTests, memoryTests) where
 import Check
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
-import Control.Exception (Handler (..), IOException, bracket, catches)
+import Control.Exception (Handler (..), IOException, bracket, catches, evaluate)
 import Control.Monad (forM_, replicateM, replicateM_)
 import Data.Aeson
 import Data.Aeson.Types (Pair)
+import Data.ByteString qualified as B
+import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
 import Data.List (sort)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as T
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Network.Socket qualified as Socket
 import Network.WebSockets qualified as WS
@@ -42,7 +45,7 @@ serverTests =
 
 -- | These tests look at the memory of the whole program, so nothing else may run at the same time.
 memoryTests :: IO (String, [Test])
-memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers]
+memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewFilters]
 
 -- * The scenarios
 
@@ -355,14 +358,47 @@ holdsFewAnswers :: IO [Test]
 holdsFewAnswers = do
   relay <- relayWith (notes 5000)
   serving relay $ \port -> client port $ \slow -> do
-    before <- liveBytes
+    before <- calmBytes
     most <- withAsync (replicateM_ 1000 (request slow "a" [["until" .= int (500 * n)] | n <- [1 .. 10]])) $ \_ ->
       mostBytes (before + limit)
     pure [lessThan "a client that does not read holds less than 20 MB" limit (most - before)]
   where
     limit = 20000000
 
+-- | This client reads everything, but it asks with the biggest filters that fit into a message.
+-- Without a limit, its filters need more than 150 MB.
+holdsFewFilters :: IO [Test]
+holdsFewFilters = withRelay $ \port -> client port $ \c -> do
+  let ask filters n = WS.sendTextData c (requestWith filters (B8.pack (show (n :: Int)))) >> hear c
+  -- The test needs memory for these texts too, so they must be complete before it starts to count.
+  tags <- evaluate (manyTags 60000)
+  authors <- evaluate (B.concat ["{\"authors\":[", commaList [T.justifyRight 64 '0' (T.pack (show n)) | n <- [1 .. 7000 :: Int]], "]}"])
+  before <- calmBytes
+  withTags <- mapM (ask tags) [1 .. 20]
+  withAuthors <- mapM (ask authors) [21 .. 70]
+  after <- liveBytes
+  replaced <- ask authors 21
+  say c ["CLOSE", "21"]
+  afterClose <- ask authors 71
+  pure
+    [ lessThan "a client with big filters holds less than 20 MB" 20000000 (after - before)
+    , equal "a filter with 60000 tags is too big" (map (drop 2 . start) withTags) (replicate 20 ["error"])
+    , equal "five requests with 7000 authors are fine, but no more" (map (take 1 . start) withAuthors) (replicate 5 ["EOSE"] ++ replicate 45 ["CLOSED"])
+    , equal "a client can still replace one of them" replaced (eose "21")
+    , equal "after CLOSE, there is room for another one" afterClose (eose "71")
+    ]
+
 -- * Helpers
+
+-- | A request as text, so that it needs little memory.
+requestWith :: B.ByteString -> B.ByteString -> B.ByteString
+requestWith filters subId = B.concat ["[\"REQ\",\"", subId, "\",", filters, "]"]
+
+manyTags :: Int -> B.ByteString
+manyTags count = B.concat ["{\"#t\":[", commaList [T.pack (show n) | n <- [1 .. count]], "]}"]
+
+commaList :: [Text] -> B.ByteString
+commaList texts = T.encodeUtf8 (T.intercalate "," ["\"" <> text <> "\"" | text <- texts])
 
 -- | The memory that the program needs now, without garbage.
 liveBytes :: IO Int
@@ -370,6 +406,14 @@ liveBytes = do
   performMajorGC
   stats <- getRTSStats
   pure (fromIntegral stats.gc.gcdetails_live_bytes)
+
+-- | The memory when the connections of earlier tests are really gone. If not, a test could look better than it is.
+calmBytes :: IO Int
+calmBytes = do
+  earlier <- liveBytes
+  threadDelay 200000
+  now <- liveBytes
+  if earlier - now > 50000 then calmBytes else pure now
 
 -- | Looks at the memory for three seconds, and returns the highest number. It stops as soon as there is too much.
 -- On a slow computer, a bad relay may need more time to fill the memory. But a good relay never fails here.

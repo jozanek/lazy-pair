@@ -22,6 +22,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text.Foreign (lengthWord8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Unique (Unique, newUnique)
 import GHC.Clock (getMonotonicTime)
@@ -44,11 +45,16 @@ data Relay = Relay
 data Client = Client
   { name :: !Unique
   , logins :: !(TVar (Set PubKey)) -- always empty until the relay knows AUTH
-  , subscriptions :: !(TVar (Map SubId [Filter]))
+  , subscriptions :: !(TVar (Map SubId Subscription))
   , sent :: !(TVar [Double]) -- when its last events came, for 'countEvent'
   , outgoing :: !(TBQueue Outgoing) -- everything that the relay sends to this client
   , waitingAnswers :: !(TVar Int) -- the number of 'Stored' in the queue
   , tooSlow :: !(TVar Bool)
+  }
+
+data Subscription = Subscription
+  { filters :: ![Filter]
+  , room :: !Int -- see 'filterRoom'
   }
 
 -- | One place in the queue of a client.
@@ -60,6 +66,20 @@ data Outgoing
 maxSubscriptions, maxFilters :: Int
 maxSubscriptions = 200
 maxFilters = 100
+
+-- | All filters of a client together need at most this much room. It is enough for 40,000 IDs and keys, for example
+-- eight subscriptions that each name 5,000 authors.
+maxFilterRoom :: Int
+maxFilterRoom = 4000000
+
+-- | About how many bytes of memory the filter needs. Measured: 320 for a filter without values, 104 for an ID or a key,
+-- 106 for an empty tag list, and 96 for a text of 3 letters.
+filterRoom :: Filter -> Int
+filterRoom wanted =
+  300 + 100 * (count wanted.ids + count wanted.authors + count wanted.kinds) + sum (fmap listRoom wanted.tagLists)
+  where
+    count = maybe 0 Set.size
+    listRoom values = 100 + sum [100 + lengthWord8 value | value <- Set.toList values]
 
 -- | One filter returns at most this many stored events. A client asks for older ones with @until@.
 maxStored :: Int
@@ -113,7 +133,10 @@ receive relay client bytes = case readMessage bytes of
     tooFast <- isTooFast relay event client
     answer <- if tooFast then pure (Answer event.eventId False slowDown) else publish relay event client
     atomically (send client [answer])
-  Right (Subscribe subId filters) -> atomically (subscribe relay client subId filters)
+  Right (Subscribe subId filters) -> do
+    -- This also reads the filters completely. If not, they could keep the whole message in memory.
+    room <- evaluate (sum (map filterRoom filters))
+    atomically (subscribe relay client subId Subscription {filters, room})
   Right (Unsubscribe subId) -> atomically (unsubscribe client subId)
   Left (Closed subId reason) -> atomically (endSubscription client subId reason)
   Left answer -> atomically (send client [answer])
@@ -171,26 +194,26 @@ sendToReaders relay event = do
   for_ everyone $ \client -> do
     loggedIn <- readTVar client.logins
     active <- readTVar client.subscriptions
-    let messages = [Found subId event | (subId, filters) <- Map.toList active, any (`matches` event) filters]
+    let messages = [Found subId event | (subId, wanted) <- Map.toList active, any (`matches` event) wanted.filters]
     unless (null messages || not (canRead relay.config loggedIn event)) $ do
       full <- isFullTBQueue client.outgoing
       if full then writeTVar client.tooSlow True else send client messages
 
 -- | The search and the new subscription are one step. So the client misses no event,
 -- and it gets none twice. A second request with the same ID replaces the first one.
-subscribe :: Relay -> Client -> SubId -> [Filter] -> STM ()
-subscribe relay client subId filters = do
+subscribe :: Relay -> Client -> SubId -> Subscription -> STM ()
+subscribe relay client subId new = do
   loggedIn <- readTVar client.logins
   active <- readTVar client.subscriptions
-  case refusal loggedIn active of
+  case refusal loggedIn (Map.delete subId active) of
     Just reason -> endSubscription client subId reason
     Nothing -> do
       waitForPlace
       -- Read the store only now. While a request waits for a place, a new event must not start its search again.
       current <- readTVar relay.store
-      writeTVar client.subscriptions $! Map.insert subId filters active
+      writeTVar client.subscriptions $! Map.insert subId new active
       modifyTVar' client.waitingAnswers (+ 1)
-      let stored = query (canRead relay.config loggedIn) (map withMaxStored filters) current
+      let stored = query (canRead relay.config loggedIn) (map withMaxStored new.filters) current
           answer = map (Found subId) stored ++ [EndOfStored subId]
       -- The search is complete before the answer goes to the queue. If not, the answer could keep the old store.
       answer `seq` writeTBQueue client.outgoing (Stored answer)
@@ -200,11 +223,13 @@ subscribe relay client subId filters = do
       full <- isFullTBQueue client.outgoing
       check (waiting < maxWaitingAnswers && not full)
     withMaxStored wanted = wanted {limit = Just (maybe maxStored (min maxStored) wanted.limit)}
-    refusal :: Set PubKey -> Map SubId [Filter] -> Maybe Text
-    refusal loggedIn active
-      | length filters > maxFilters = Just "error: this request has too many filters"
-      | Map.size (Map.delete subId active) >= maxSubscriptions = Just "error: you have too many subscriptions"
-      | otherwise = refuseRequest relay.config loggedIn filters
+    refusal :: Set PubKey -> Map SubId Subscription -> Maybe Text
+    refusal loggedIn others
+      | length new.filters > maxFilters = Just "error: this request has too many filters"
+      | Map.size others >= maxSubscriptions = Just "error: you have too many subscriptions"
+      | new.room + sum (fmap (.room) others) > maxFilterRoom =
+          Just "error: all your filters together are too big, close a subscription or ask for less"
+      | otherwise = refuseRequest relay.config loggedIn new.filters
 
 unsubscribe :: Client -> SubId -> STM ()
 unsubscribe client subId = modifyTVar' client.subscriptions (Map.delete subId)
