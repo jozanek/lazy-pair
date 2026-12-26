@@ -86,8 +86,9 @@ filterRoom wanted =
 maxStored :: Int
 maxStored = 500
 
--- | At most this many answers with stored events wait for each client. The next search starts when the client
--- has read enough. A client that never reads would fill the memory with answers.
+-- | At most this many answers with stored events wait for each client, together with the one that the relay sends
+-- now. The next search starts when the client has read enough. Without this, a client that never reads would fill
+-- the memory with answers.
 maxWaitingAnswers :: Int
 maxWaitingAnswers = 2
 
@@ -115,13 +116,20 @@ disconnect :: Relay -> Client -> IO ()
 disconnect relay client = atomically (modifyTVar' relay.clients (Map.delete client.name))
 
 -- | Waits for the next messages to this client.
+--
+-- An answer with stored events comes in pieces, and its rest stays the first in the queue. While the network
+-- sends messages, it needs much more memory for each of them than this list.
 nextMessages :: Client -> IO [RelayMessage]
 nextMessages client = atomically $ do
   next <- readTBQueue client.outgoing
   case next of
     Other messages -> pure messages
-    -- Nothing else makes this number smaller. When a subscription ends, its answer still waits.
-    Stored messages -> messages <$ modifyTVar' client.waitingAnswers (subtract 1)
+    Stored messages -> do
+      let (piece, rest) = splitAt 50 messages
+      if null rest
+        then modifyTVar' client.waitingAnswers (subtract 1) -- only here. When a subscription ends, its answer still waits.
+        else unGetTBQueue client.outgoing (Stored rest)
+      pure piece
 
 -- | Returns when the client did not read its messages for so long that its queue is full.
 waitUntilTooSlow :: Client -> IO ()

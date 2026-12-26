@@ -34,7 +34,7 @@ serverTests :: IO [(String, [Test])]
 serverTests =
   mapConcurrently
     id
-    [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed]
+    [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed, keepsOrder]
     , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
     , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
@@ -115,6 +115,20 @@ endsAfterClosed = withRelay $ \port -> client port $ \reader -> client port $ \w
   pure
     [ equal "a wrong filter gets CLOSED" (start answer) ["CLOSED", "a", "invalid"]
     , check "after CLOSED, the old subscription with this ID sends nothing" silent
+    ]
+
+-- | Without a network, so that the new event comes in the middle of the answer for sure.
+keepsOrder :: IO [Test]
+keepsOrder = do
+  relay <- relayWith (notes 120)
+  [writer, reader] <- replicateM 2 (connect relay)
+  receive relay reader (requestWith "{}" "a")
+  first <- nextMessages reader
+  receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON note2]))
+  rest <- concat <$> replicateM 3 (nextMessages reader)
+  pure
+    [ check "a long answer comes in pieces" (length first < 120)
+    , equal "a new event comes after the whole answer" (first ++ rest) (map (Found "a") (reverse (notes 120)) ++ [EndOfStored "a", Found "a" note2])
     ]
 
 answersEvents :: IO [Test]
