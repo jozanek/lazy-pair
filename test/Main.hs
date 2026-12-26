@@ -10,7 +10,7 @@ import FilesTests (filesTests)
 import FilterTests (filterTests)
 import MessageTests (messageTests)
 import Nostr.Signature (selfTest)
-import ServerTests (serverTests)
+import ServerTests (memoryTests, serverTests)
 import StoreTests (storeTests)
 
 main :: IO ()
@@ -21,6 +21,7 @@ main = do
   examples@[_, envelope, _] <- either fail pure (traverse eitherDecodeStrict (B8.lines text))
   files <- filesTests
   live <- serverTests
+  memory <- memoryTests
   runTests $
     map exampleTests examples
       ++ [eventTests, filterTests, messageTests]
@@ -28,3 +29,4 @@ main = do
       ++ accessTests envelope
       ++ files
       ++ live
+      ++ [memory]

@@ -1,7 +1,8 @@
 -- | Starts the relay on a free port and talks to it over real connections.
-module ServerTests (serverTests) where
+module ServerTests (serverTests, memoryTests) where
 
 import Check
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
 import Control.Exception (Handler (..), IOException, bracket, catches)
 import Control.Monad (forM_, replicateM, replicateM_)
@@ -12,14 +13,17 @@ import Data.List (sort)
 import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Network.Socket qualified as Socket
 import Network.WebSockets qualified as WS
 import Nostr.Event
+import Nostr.Message (RelayMessage (..))
 import People
 import Relay.Config
 import Relay.Hub
 import Relay.Server
-import Relay.Store (emptyStore)
+import Relay.Store (emptyStore, save)
+import System.Mem (performMajorGC)
 import System.Timeout (timeout)
 
 -- | Alice owns the relay.
@@ -29,12 +33,16 @@ serverTests =
     id
     [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed]
     , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
-    , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, marksSlowClient, endsSlowConnection]
+    , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
     ]
   where
     -- Each scenario has its own relay, so they can all run at the same time.
     group title scenarios = (,) title . concat <$> mapConcurrently id scenarios
+
+-- | These tests look at the memory of the whole program, so nothing else may run at the same time.
+memoryTests :: IO (String, [Test])
+memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers]
 
 -- * The scenarios
 
@@ -213,6 +221,39 @@ limitsOthers = withRelay $ \port -> client port $ \c -> do
     , equal "a reply of more than 64 KiB is refused, and the connection stays" (drop 2 (start big)) ["false", "invalid"]
     ]
 
+-- | Without a network, to see exactly when a request waits.
+limitsAnswers :: IO [Test]
+limitsAnswers = do
+  relay <- relayInMemory
+  c <- connect relay
+  let ask subId = receive relay c ("[\"REQ\",\"" <> subId <> "\",{}]")
+      close subId = receive relay c ("[\"CLOSE\",\"" <> subId <> "\"]")
+      isDoneWithin time action = isJust <$> timeout time action
+  -- The second request replaces the first one, and then the subscription ends. But both answers still wait.
+  two <- isDoneWithin 5000000 (ask "a" >> ask "a" >> close "a")
+  three <- isDoneWithin 50000 (ask "b")
+  first <- nextMessages c
+  afterReading <- isDoneWithin 5000000 (ask "b")
+  others <- replicateM 2 (nextMessages c)
+  -- Some of these subscriptions end before their answer is gone, and every third request is wrong.
+  let many = forM_ [1 .. 300 :: Int] $ \n -> case n `mod` 3 of
+        0 -> receive relay c "[\"REQ\",\"wrong\",{\"search\":1}]"
+        1 -> ask "a"
+        _ -> ask "b" >> close "b"
+  answers <- withAsync many $ \_ -> timeout 10000000 (replicateM 300 (nextMessages c))
+  pure
+    [ check "two answers can wait" two
+    , check "the third request waits, also when the subscription of the first two ended" (not three)
+    , equal "the first answer is for the first request" first [EndOfStored "a"]
+    , check "the third request goes on when the client reads" afterReading
+    , equal "the other answers come in order" others [[EndOfStored "a"], [EndOfStored "b"]]
+    , equal "300 requests at once get 300 answers" (length . filter isEnd . concat <$> answers, length <$> answers) (Just 200, Just 300)
+    ]
+  where
+    isEnd message = case message of
+      EndOfStored _ -> True
+      _ -> False
+
 -- | Without a network, to see exactly when it happens.
 marksSlowClient :: IO [Test]
 marksSlowClient = do
@@ -309,7 +350,39 @@ publishesInTurn = withRelay $ \port -> client port $ \reader -> do
       Success parts | String text <- last parts -> Just text
       _ -> Nothing
 
+-- | This client sends 1000 requests and reads nothing. Each answer has all 5000 events, so 1000 answers need 240 MB.
+holdsFewAnswers :: IO [Test]
+holdsFewAnswers = do
+  relay <- relayWith (notes 5000)
+  serving relay $ \port -> client port $ \slow -> do
+    before <- liveBytes
+    most <- withAsync (replicateM_ 1000 (request slow "a" [["until" .= int (500 * n)] | n <- [1 .. 10]])) $ \_ ->
+      mostBytes (before + limit)
+    pure [lessThan "a client that does not read holds less than 20 MB" limit (most - before)]
+  where
+    limit = 20000000
+
 -- * Helpers
+
+-- | The memory that the program needs now, without garbage.
+liveBytes :: IO Int
+liveBytes = do
+  performMajorGC
+  stats <- getRTSStats
+  pure (fromIntegral stats.gc.gcdetails_live_bytes)
+
+-- | Looks at the memory for three seconds, and returns the highest number. It stops as soon as there is too much.
+-- On a slow computer, a bad relay may need more time to fill the memory. But a good relay never fails here.
+mostBytes :: Int -> IO Int
+mostBytes tooMuch = go (30 :: Int) 0
+  where
+    go 0 most = pure most
+    go left most = do
+      now <- max most <$> liveBytes
+      if now > tooMuch then pure now else threadDelay 100000 >> go (left - 1) now
+
+lessThan :: String -> Int -> Int -> Test
+lessThan name limit actual = check (name ++ " (" ++ show (actual `div` 100000) ++ " x 0.1 MB)") (actual < limit)
 
 note, note2 :: Event
 note = event alice 1 1000 [] "note"
@@ -319,13 +392,18 @@ notes :: Int -> [Event]
 notes count = [event alice 1 (fromIntegral n) [] (T.pack (show n)) | n <- [1 .. count]]
 
 relayInMemory :: IO Relay
-relayInMemory = newRelay config (\_ _ _ -> pure ()) (emptyStore config)
+relayInMemory = relayWith []
+
+relayWith :: [Event] -> IO Relay
+relayWith events = newRelay config (\_ _ _ -> pure ()) $! foldl' (flip save) (emptyStore config) events
   where
     config = newConfig (key alice)
 
 withRelay :: (Int -> IO a) -> IO a
-withRelay use = do
-  relay <- relayInMemory
+withRelay use = relayInMemory >>= (`serving` use)
+
+serving :: Relay -> (Int -> IO a) -> IO a
+serving relay use =
   bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close $ \listening -> do
     port <- Socket.socketPort listening
     withAsync (serve relay listening) $ \_ -> use (fromIntegral port)
