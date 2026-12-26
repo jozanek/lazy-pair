@@ -76,8 +76,8 @@ compareTests =
 
     readers :: [(String, Event -> Bool)]
     readers = [("the owner", const True), ("a stranger", \e -> e.kind /= 1059)]
-    -- Each filter alone, and each one together with a very different one.
-    requests = map pure oneFilter ++ zipWith (\one other -> [one, other]) oneFilter (drop 1234 oneFilter)
+    -- Each filter alone, and each one together with the next one. These two are similar, so they often find the same events.
+    requests = map pure oneFilter ++ zipWith (\one next -> [one, next]) oneFilter (drop 1 oneFilter)
     oneFilter =
       [ wants (concat [ids, authors, kinds, tag, time, limit])
       | ids <- [] : map (\events -> ["ids" .= map idText events]) [[], [note], [profile], [article, envelope, note, sameTime, unknown], take 40 many]
@@ -103,9 +103,9 @@ compareTests =
       , ("many events and deletions", normal, many ++ deletions)
       , ("a full inbox", normal {maxInbox = 30000}, many ++ deletions)
       ]
-    -- At each time, there are 18 events. With fewer than 100 events, the store would never look up five IDs,
-    -- because it is faster to read all events then.
-    many =[new person kind time | time <- [1 .. 30], person <- [alice, bob, carol], kind <- [0, 1, 3, 1059, 10002, 30023]]
+    -- At each time, there are 18 events. With fewer than 120 events, the store would never look up six addresses
+    -- (two authors with three kinds), because it is faster to read all events then.
+    many = [new person kind time | time <- [1 .. 30], person <- [alice, bob, carol], kind <- [0, 1, 3, 1059, 10002, 30023]]
     new person kind time = event person kind time [["d", T.pack (show (time `mod` 10))]] (T.pack (show time))
     deletions = [event person 5 31 [deletes (new person kind time) | kind <- [0, 1, 30023], time <- [25, 30]] "" | person <- [alice, bob]]
 
