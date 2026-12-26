@@ -22,12 +22,12 @@ serve relay listening = forever $ do
     Right (socket, _) -> void (forkFinally (handleConnection relay socket) (finish socket))
     Left problem -> do
       -- For example: the system has no more file handles. Wait until some connections end.
-      report (problem :: IOException)
+      report relay (problem :: IOException)
       threadDelay 100000
   where
     finish socket result = do
       Socket.close socket
-      either reportUnexpected pure result
+      either (reportUnexpected relay) pure result
 
 handleConnection :: Relay -> Socket -> IO ()
 handleConnection relay socket = do
@@ -50,9 +50,9 @@ options =
     maxMessage = 512 * 1024
 
 -- | It is normal that a client goes away or sends something that is not a WebSocket message.
-reportUnexpected :: SomeException -> IO ()
-reportUnexpected problem
+reportUnexpected :: Relay -> SomeException -> IO ()
+reportUnexpected relay problem
   | Just (_ :: WS.ConnectionException) <- fromException problem = pure ()
   | Just (_ :: WS.HandshakeException) <- fromException problem = pure ()
   | Just (_ :: IOException) <- fromException problem = pure ()
-  | otherwise = report problem
+  | otherwise = report relay problem

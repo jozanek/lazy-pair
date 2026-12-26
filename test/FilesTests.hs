@@ -13,7 +13,7 @@ import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Either (isLeft)
 import Data.IORef
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -53,6 +53,7 @@ filesTests = do
       , explainsBadFolder
       , finishesForLeavingClient
       , survivesFailure
+      , saysProblemOnce
       , hidesFiles
       , cleansFullInbox
       , keepsDeletedAway
@@ -301,6 +302,37 @@ survivesFailure _ = do
   where
     note = event alice 1 1 [] "note"
 
+-- | Strangers can cause the same problem again and again. If the relay always said it, a log file could fill the disk.
+saysProblemOnce :: FilePath -> IO [Test]
+saysProblemOnce _ = do
+  time <- newIORef 0
+  problem <- newIORef ""
+  said <- newIORef []
+  let keep _ _ _ = readIORef problem >>= ioError . userError
+  relay <- newRelayWith (readIORef time) (\text -> modifyIORef said (text :)) config keep (emptyStore config)
+  -- For each problem, the relay refuses one event. The result is what it says about them.
+  let linesAt now problems = do
+        writeIORef time now
+        writeIORef said []
+        forM_ problems $ \text -> writeIORef problem text >> publish relay (event alice 1 1 [] "note")
+        reverse <$> readIORef said
+      twoProblems = concat (replicate 10 ["a", "b"])
+  first <- linesAt 1000 twoProblems
+  tooEarly <- linesAt 1059 twoProblems
+  later <- linesAt 1060 twoProblems
+  many <- linesAt 2000 numbers
+  again <- linesAt 2000 (take 1 numbers)
+  pure
+    [ equal "20 refused events with two problems give two lines" first (map line ["a", "b"])
+    , equal "in the next minute, the relay does not say them again" tooEarly []
+    , equal "after the minute, it says each one once more" later (map line ["a", "b"])
+    , equal "it says every new problem at once" many (map line numbers)
+    , equal "it does not remember 100 lines, so strangers cannot fill the memory" again (map line (take 1 numbers))
+    ]
+  where
+    line text = "Problem: user error (" ++ text ++ ")"
+    numbers = map show [1 .. 100 :: Int]
+
 hidesFiles :: FilePath -> IO [Test]
 hidesFiles folder = do
   let modes = mapM modeOf [mine folder, inbox folder]
@@ -357,7 +389,7 @@ keepsDeletedAway folder = do
 survivesFailedCleanup :: FilePath -> IO [Test]
 survivesFailedCleanup folder = do
   time <- newIORef 1000
-  ((refused, during, tooEarly, own, unchanged, accepted), _) <- sessionWithClock (readIORef time) small folder $ \relay _ -> do
+  ((refused, during, tooEarly, own, unchanged, accepted), said) <- sessionWithClock (readIORef time) small folder $ \relay _ -> do
     mapM_ (publish relay) (take 20 smallReplies)
     before <- B.readFile (inbox folder)
     (refused, during) <- cannotReplace (inbox folder) ((,) <$> publish relay next <*> everything relay)
@@ -370,17 +402,19 @@ survivesFailedCleanup folder = do
     pure (refused, length during, tooEarly, own, after == before, accepted)
   ids <- idsIn (inbox folder)
   pure
-    [ equal "if the cleanup fails, the relay refuses the event" refused noRoom
-    , equal "in the next minute, it does not try the cleanup again" tooEarly [noRoom, noRoom]
+    [ equal "if the cleanup fails, the relay refuses the event" refused (answer "error: the relay could not save this event")
+    , equal "in the next minute, it does not try the cleanup again" tooEarly $
+        replicate 2 (answer "error: the relay has no room for this event now, try again later")
     , equal "but it takes the owner's note" own [Answer note.eventId True ""]
     , equal "nothing else changes" (during, unchanged) (18, True)
     , equal "after the minute, the relay takes the event" accepted [Answer next.eventId True ""]
     , equal "then the event is in the file" (length ids, last ids) (18, idText next)
+    , equal "the relay says one line about the cleanup, and one about the events after it" (length (filter ("Problem: " `isPrefixOf`) said)) 2
     ]
   where
     next = smallReply 21
     note = event alice 1 1 [] "note"
-    noRoom = [Answer next.eventId False "error: the relay could not save this event"]
+    answer reason = [Answer next.eventId False reason]
 
 -- | A hard stop during a cleanup leaves the new files, and they can fill the disk. The start can need this space
 -- to repair a last line. So the relay must delete them before it reads the files. Here, it stops at a damaged line.
@@ -502,12 +536,13 @@ session = sessionWith config
 sessionWith :: Config -> FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
 sessionWith = sessionWithClock (pure 0)
 
--- | The clock gives the time in seconds.
+-- | The clock gives the time in seconds, for the files and for the relay.
 sessionWithClock :: IO Double -> Config -> FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
 sessionWithClock clock settings folder use = do
   said <- newIORef []
-  result <- withFilesAndClock clock (\line -> modifyIORef said (line :)) folder settings $ \files store -> do
-    relay <- newRelay settings (append files) store
+  let say line = modifyIORef said (line :)
+  result <- withFilesAndClock clock say folder settings $ \files store -> do
+    relay <- newRelayWith clock say settings (append files) store
     use relay store
   (,) result <$> readIORef said
 

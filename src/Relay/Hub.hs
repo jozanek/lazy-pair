@@ -2,6 +2,7 @@
 module Relay.Hub
   ( Relay
   , newRelay
+  , newRelayWith
   , Client
   , connect
   , disconnect
@@ -35,6 +36,7 @@ import Relay.Access
 import Relay.Config
 import Relay.Store
 import System.IO (hPutStrLn, stderr)
+import System.IO.Error (isFullError)
 
 data Relay = Relay
   { config :: !Config
@@ -42,6 +44,9 @@ data Relay = Relay
   , store :: !(TVar Store)
   , clients :: !(TVar (Map Unique Client))
   , writing :: !(MVar ()) -- held by the one client that publishes at this moment
+  , clock :: !(IO Double)
+  , say :: !(String -> IO ())
+  , lastLines :: !(MVar [(Double, String)]) -- what it said and when, newest first, for 'report'
   }
 
 data Client = Client
@@ -107,7 +112,16 @@ maxAnswerText = 200
 -- before it tells anybody about the event. The store that @keep@ gets has this event already.
 -- If @keep@ throws an 'IOException', the relay does not take the event.
 newRelay :: Config -> (File -> Event -> Store -> IO ()) -> Store -> IO Relay
-newRelay config keep store = Relay config keep <$> newTVarIO store <*> newTVarIO Map.empty <*> newMVar ()
+newRelay = newRelayWith getMonotonicTime (hPutStrLn stderr) -- not the time of day, because that can jump
+
+-- | The clock gives the time in seconds, and @say@ gets each line about a problem. Only the tests use their own ones.
+newRelayWith :: IO Double -> (String -> IO ()) -> Config -> (File -> Event -> Store -> IO ()) -> Store -> IO Relay
+newRelayWith clock say config keep initial = do
+  store <- newTVarIO initial
+  clients <- newTVarIO Map.empty
+  writing <- newMVar ()
+  lastLines <- newMVar []
+  pure Relay {config, keep, store, clients, writing, clock, say, lastLines}
 
 connect :: Relay -> IO Client
 connect relay = do
@@ -189,7 +203,7 @@ makeSmall answer = Lazy.length (writeMessage small) `seq` small -- this computes
 -- so a client that tries again and again still gets its 30 events in a minute.
 isTooFast :: Relay -> Event -> Client -> IO Bool
 isTooFast relay event client = do
-  now <- getMonotonicTime -- not the time of day, because that can jump
+  now <- relay.clock
   atomically $ do
     loggedIn <- readTVar client.logins
     if isLimited relay.config loggedIn event then count now else pure False
@@ -220,13 +234,19 @@ publish relay event client = withMVar relay.writing $ \_ -> do
       case saved of
         Right () -> pure (Answer event.eventId True "")
         Left problem -> do
-          report (problem :: IOException)
-          pure (Answer event.eventId False "error: the relay could not save this event")
+          report relay problem
+          pure (Answer event.eventId False (reasonFor problem))
     ForwardOnly -> do
       atomically (sendToReaders relay event)
       pure (Answer event.eventId True "")
     Skip reason -> pure (Answer event.eventId True reason)
     Refuse reason -> pure (Answer event.eventId False reason)
+  where
+    -- The exact problem is only for the owner, because it has the names of files.
+    reasonFor :: IOException -> Text
+    reasonFor problem
+      | isFullError problem = "error: the relay has no room for this event now, try again later"
+      | otherwise = "error: the relay could not save this event"
 
 -- | Sends a new event to each client that asked for it and may see it. This never waits:
 -- a client with a full queue is marked, and its connection ends.
@@ -290,6 +310,17 @@ send :: Client -> [RelayMessage] -> STM ()
 send client messages =
   unless (null messages) $ foldr seq () messages `seq` writeTBQueue client.outgoing (Other messages)
 
--- | Tells the owner about a problem, in the terminal.
-report :: Exception e => e -> IO ()
-report = hPutStrLn stderr . ("Problem: " ++) . displayException
+-- | Tells the owner about a problem, in the terminal. The same line comes at most once in a minute: strangers can
+-- cause a problem again and again, and a log file with all these lines could fill the disk.
+--
+-- The relay remembers only the last ten lines, so strangers cannot fill the memory either.
+report :: Exception e => Relay -> e -> IO ()
+report relay problem = modifyMVar_ relay.lastLines $ \earlier -> do
+  now <- relay.clock
+  if or [now - time < 60 | (time, old) <- earlier, old == line]
+    then pure earlier
+    else do
+      relay.say line
+      pure (take 10 ((now, line) : earlier))
+  where
+    line = "Problem: " ++ displayException problem
