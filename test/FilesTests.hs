@@ -28,7 +28,7 @@ import Relay.Store
 import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, removeDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix (FileMode, createLink, fileMode, fileSize, getFileStatus)
+import System.Posix (FileMode, fileMode, fileSize, getFileStatus)
 import System.Posix.Resource
 import System.Posix.Signals (Handler (Ignore), fileSizeLimitExceeded, installHandler)
 import System.Posix.Temp (mkdtemp)
@@ -39,7 +39,7 @@ import System.Timeout (timeout)
 -- No test can see if an event survives a power loss, so nothing here checks the calls of @sync@.
 filesTests :: IO [(String, [Test])]
 filesTests = do
-  alone <- (++) <$> withFolder undoesHalfWrite <*> withFolder usesFolderOnce
+  alone <- mapM withFolder [undoesHalfWrite, namesFullFile, usesFolderOnce]
   together <-
     mapConcurrently
       withFolder
@@ -63,7 +63,7 @@ filesTests = do
       , savesDeletedIdsFirst
       , cleansWithoutTerminal
       ]
-  pure [("Files", alone ++ concat together)]
+  pure [("Files", concat (alone ++ together))]
 
 -- * The scenarios
 
@@ -238,19 +238,14 @@ explainsBadFolder folder = do
   problem <- problemOf (session (folder </> "file") (\_ _ -> pure ()))
   pure [check "a file cannot be the folder, and the relay says so" ("Cannot use this folder" `isInfixOf` problem)]
 
--- | The system lets the relay write only a part of the line, as with a full disk.
--- The limit counts for the whole program, so no other scenario may run at the same time.
+-- | The system lets the relay write only a part of the line.
 undoesHalfWrite :: FilePath -> IO [Test]
-undoesHalfWrite folder = do
-  _ <- installHandler fileSizeLimitExceeded Ignore Nothing
+undoesHalfWrite folder =
   withFiles (const (pure ())) folder config $ \files store -> do
     let add e = append files Mine e store
     add one
     before <- B.readFile (mine folder)
-    limits <- getResourceLimit ResourceFileSize
-    let limited = limits {softLimit = ResourceLimit (fromIntegral (B.length before) + 100)}
-    failed <- bracket_ (setResourceLimit ResourceFileSize limited) (setResourceLimit ResourceFileSize limits) $
-      try @IOException (add two)
+    failed <- withMaxFileSize (B.length before + 100) (try @IOException (add two))
     after <- B.readFile (mine folder)
     add three
     ids <- idsIn (mine folder)
@@ -263,6 +258,14 @@ undoesHalfWrite folder = do
     one = event alice 1 1 [] "one"
     two = event alice 1 2 [] "two"
     three = event alice 1 3 [] "three"
+
+-- | A cleanup writes two files. Here, the first one has enough space, but the second one has not.
+namesFullFile :: FilePath -> IO [Test]
+namesFullFile folder = do
+  _ <- session folder $ \relay _ -> mapM_ (publish relay) [bobsMistake, bobsDeletion]
+  B.writeFile (deletedFile folder) (B8.unlines (map (Lazy.toStrict . encode . idText) smallReplies))
+  (_, said) <- withMaxFileSize 2000 (session folder (\_ _ -> pure ()))
+  pure [equal "the relay says which file has no space" (map ("deleted.jsonl.new: " `isInfixOf`) said) [True]]
 
 -- | The connection of a client ends while the relay saves its event.
 finishesForLeavingClient :: FilePath -> IO [Test]
@@ -335,21 +338,19 @@ cleansFullInbox folder = do
 keepsDeletedAway :: FilePath -> IO [Test]
 keepsDeletedAway folder = do
   (first, _) <- sessionWith small folder $ \relay _ -> do
-    mapM_ (publish relay) (bad : request : smallReplies)
-    publish relay bad
+    mapM_ (publish relay) (bobsMistake : bobsDeletion : smallReplies)
+    publish relay bobsMistake
   ids <- idsIn (inbox folder)
-  mode <- modeOf (folder </> "deleted.jsonl")
-  (later, _) <- sessionWith small folder $ \relay _ -> publish relay bad
-  (last', _) <- sessionWith small folder $ \relay _ -> publish relay bad
+  mode <- modeOf (deletedFile folder)
+  (later, _) <- sessionWith small folder $ \relay _ -> publish relay bobsMistake
+  (last', _) <- sessionWith small folder $ \relay _ -> publish relay bobsMistake
   pure
-    [ check "the deleted reply and its request are not in the file any more" (all ((`notElem` ids) . idText) [bad, request])
+    [ check "the deleted reply and its request are not in the file any more" (all ((`notElem` ids) . idText) [bobsMistake, bobsDeletion])
     , equal "the relay still refuses the reply, also after two restarts" [first, later, last'] (replicate 3 [blocked])
     , equal "only the user can read the file with the deleted IDs" mode 0o600
     ]
   where
-    bad = event bob 1 1 [to alice] "a bad reply"
-    request = event bob 5 2 [deletes bad] ""
-    blocked = Answer bad.eventId False "blocked: this event was deleted"
+    blocked = Answer bobsMistake.eventId False "blocked: this event was deleted"
 
 -- | With a full disk, a try to clean the file can take long, and the owner's notes wait for it.
 -- So the relay must not try again for each new event.
@@ -381,41 +382,27 @@ survivesFailedCleanup folder = do
     note = event alice 1 1 [] "note"
     noRoom = [Answer next.eventId False "error: the relay could not save this event"]
 
--- | A hard stop during a cleanup leaves the new files. A full disk can refuse to empty them,
--- so the relay must delete them. Each file has a second name here, which shows the difference.
+-- | A hard stop during a cleanup leaves the new files, and they can fill the disk. The start can need this space
+-- to repair a last line. So the relay must delete them before it reads the files. Here, it stops at a damaged line.
 deletesOldNewFiles :: FilePath -> IO [Test]
 deletesOldNewFiles folder = do
-  _ <- sessionWith small folder $ \relay _ -> mapM_ (publish relay) [bad, event bob 5 2 [deletes bad] ""]
-  B.writeFile (deleted ++ ".new") "from a crash"
-  (_, failed) <- cannotReplace (inbox folder) start
-  leftWithoutSpace <- doesFileExist (deleted ++ ".new")
-  forM_ files $ \path -> do
-    B.writeFile (path ++ ".new") "from a crash"
-    createLink (path ++ ".new") (path ++ ".second-name")
-  (_, cleaned) <- start
-  left <- mapM (doesFileExist . (++ ".new")) files
-  old <- mapM (B.readFile . (++ ".second-name")) files
+  forM_ newFiles $ \path -> B.writeFile path "from a crash"
+  B.writeFile (mine folder) "damaged\n"
+  problem <- problemOf (session folder (\_ _ -> pure ()))
+  left <- mapM doesFileExist newFiles
   pure
-    [ check "both cleanups run at the start" (any ("Could not remove" `isInfixOf`) failed && any ("Removed 1 " `isInfixOf`) cleaned)
-    , equal "the relay deletes the new files of a crash, and does not write into them" (old, left) (["from a crash", "from a crash"], [False, False])
-    , check "if the first new file has no space, the second one is gone too" (not leftWithoutSpace)
+    [ equal "the relay deletes the new files of a crash before it reads the old ones" ("Line 1 of " `isInfixOf` problem, left) (True, [False, False, False])
     ]
   where
-    bad = event bob 1 1 [to alice] "a bad reply"
-    deleted = folder </> "deleted.jsonl"
-    files = [inbox folder, deleted]
-    start = sessionWith small folder (\_ _ -> pure ())
+    newFiles = map (++ ".new") [mine folder, inbox folder, deletedFile folder]
 
 -- | The memory has room for 18 replies.
 tellsFirstDrop :: FilePath -> IO [Test]
 tellsFirstDrop folder = do
-  told <- forM [bad : request : take 17 smallReplies, take 2 (drop 17 smallReplies), take 1 (drop 19 smallReplies)] $ \events -> do
+  told <- forM [bobsMistake : bobsDeletion : take 17 smallReplies, take 2 (drop 17 smallReplies), take 1 (drop 19 smallReplies)] $ \events -> do
     (_, said) <- sessionWith small folder $ \relay _ -> mapM_ (publish relay) events
     pure (length (filter ("no more room" `isInfixOf`) said))
   pure [equal "after each start, the relay says once that it drops events, but not for a deleted event" told [0, 1, 1]]
-  where
-    bad = event bob 1 1 [to alice] "a bad reply"
-    request = event bob 5 2 [deletes bad] ""
 
 -- | The author hears that the request failed, so it must not have an effect later.
 forgetsRefusedRequest :: FilePath -> IO [Test]
@@ -435,15 +422,13 @@ forgetsRefusedRequest folder = do
 -- | If the relay cannot save the IDs of deleted events, their requests must stay in the inbox.
 savesDeletedIdsFirst :: FilePath -> IO [Test]
 savesDeletedIdsFirst folder = do
-  (unchanged, _) <- cannotReplace (folder </> "deleted.jsonl") . sessionWith small folder $ \relay _ -> do
-    mapM_ (publish relay) (bad : event bob 5 2 [deletes bad] "" : take 17 smallReplies)
+  (unchanged, _) <- cannotReplace (deletedFile folder) . sessionWith small folder $ \relay _ -> do
+    mapM_ (publish relay) (bobsMistake : bobsDeletion : take 17 smallReplies)
     before <- B.readFile (inbox folder)
     mapM_ (publish relay) (drop 17 smallReplies)
     after <- B.readFile (inbox folder)
     pure (before `B.isPrefixOf` after)
   pure [check "the relay removes no request before it saved the IDs of the deleted events" unchanged]
-  where
-    bad = event bob 1 1 [to alice] "a bad reply"
 
 -- | For example, the output of the relay goes to a program that does not run any more.
 cleansWithoutTerminal :: FilePath -> IO [Test]
@@ -472,9 +457,24 @@ smallReply n = event bob 1 (9000 - fromIntegral n) [to alice] "reply"
 lineSize :: Int
 lineSize = jsonSize (smallReply 1) + 1
 
-mine, inbox :: FilePath -> FilePath
+-- | A reply to Alice, and Bob's request to delete it.
+bobsMistake, bobsDeletion :: Event
+bobsMistake = event bob 1 1 [to alice] "a bad reply"
+bobsDeletion = event bob 5 2 [deletes bobsMistake] ""
+
+mine, inbox, deletedFile :: FilePath -> FilePath
 mine folder = folder </> "mine.jsonl"
 inbox folder = folder </> "inbox.jsonl"
+deletedFile folder = folder </> "deleted.jsonl"
+
+-- | The system lets the relay write only files up to this size, as with a full disk.
+-- The limit counts for the whole program, so no other scenario may run at the same time.
+withMaxFileSize :: Int -> IO a -> IO a
+withMaxFileSize bytes use = do
+  _ <- installHandler fileSizeLimitExceeded Ignore Nothing
+  limits <- getResourceLimit ResourceFileSize
+  let limited = limits {softLimit = ResourceLimit (fromIntegral bytes)}
+  bracket_ (setResourceLimit ResourceFileSize limited) (setResourceLimit ResourceFileSize limits) use
 
 -- | To replace a file, the relay writes a new one first. Here, a folder has the name of that new file.
 cannotReplace :: FilePath -> IO a -> IO a
