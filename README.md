@@ -106,7 +106,7 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 | Filters in one request | 100 |
 | All filters of one connection together | 4 MB of memory. An ID or a key counts as 100 bytes, so 40,000 of them fit |
 | Stored events for each filter | 500 |
-| Answers with stored events that wait for a slow client | 2. The relay starts the next search when the client has read enough |
+| Answers with stored events that wait for a slow client | 2. For the next request, the relay waits until the client has read enough. Until then, it reads nothing else from this client, so its events wait too |
 | Waiting messages for a slow client | 1000, then its connection ends |
 
 These limits are only for events from others:

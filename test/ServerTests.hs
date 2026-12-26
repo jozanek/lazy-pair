@@ -375,9 +375,13 @@ holdsFewAnswers = do
   relay <- relayWith (notes 5000)
   serving relay $ \port -> client port $ \slow -> do
     before <- calmBytes
-    most <- withAsync (replicateM_ 1000 (request slow "a" [["until" .= int (500 * n)] | n <- [1 .. 10]])) $ \_ ->
-      mostBytes (before + limit)
-    pure [lessThan "a client that does not read holds less than 20 MB" limit (most - before)]
+    withAsync (replicateM_ 1000 (request slow "a" [["until" .= int (500 * n)] | n <- [1 .. 10]])) $ \_ -> do
+      most <- mostBytes (before + limit)
+      first <- hear slow
+      pure
+        [ lessThan "a client that does not read holds less than 20 MB" limit (most - before)
+        , equal "and the relay did get its requests" (take 2 (start first)) ["EVENT", "a"]
+        ]
   where
     limit = 20000000
 
