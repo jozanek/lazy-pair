@@ -23,6 +23,7 @@ import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Text.Foreign (lengthWord8)
 import Data.Time.Clock.POSIX (getPOSIXTime)
 import Data.Unique (Unique, newUnique)
@@ -98,6 +99,10 @@ maxWaitingAnswers = 2
 maxPiece :: Int
 maxPiece = 10
 
+-- | An answer to a wrong message has at most this many characters of text, and as many of an ID.
+maxAnswerText :: Int
+maxAnswerText = 200
+
 -- | @newRelay config keep store@ starts with the events of this store. It calls @keep@ for each new event,
 -- before it tells anybody about the event. The store that @keep@ gets has this event already.
 -- If @keep@ throws an 'IOException', the relay does not take the event.
@@ -168,9 +173,17 @@ receive relay client bytes = case readMessage bytes of
 -- | An answer can keep the whole message of the client in memory: its ID or its text is not computed yet,
 -- or it repeats a very long name. The result is complete and short, so many of them can wait.
 makeSmall :: RelayMessage -> RelayMessage
-makeSmall answer
-  | Lazy.length (writeMessage answer) <= 1000 = answer -- this computes the whole text
-  | otherwise = Notice "invalid: this message has a name that is too long"
+makeSmall answer = Lazy.length (writeMessage small) `seq` small -- this computes the ID and the text
+  where
+    small = case answer of
+      Answer eventId accepted reason -> Answer eventId accepted (shorten reason)
+      Closed subId reason
+        -- Only a COUNT can have such an ID. A part of the ID would not help the client.
+        | T.length subId > maxAnswerText -> Notice "invalid: this ID is too long"
+        | otherwise -> Closed subId (shorten reason)
+      Notice reason -> Notice (shorten reason)
+      other -> other
+    shorten = T.copy . T.take maxAnswerText -- without the copy, the long text stays in memory
 
 -- | Counts the event, if there is a limit for it. An event that is too fast does not count,
 -- so a client that tries again and again still gets its 30 events in a minute.

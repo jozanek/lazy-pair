@@ -452,9 +452,10 @@ forgetsWrongMessages = do
   answers <- replicateM 50 (nextMessages slow)
   pure
     [ lessThan "50 answers to big wrong messages need less than 1 MB" 1000000 (after - before)
-    , equal "30 of them are a NOTICE" (length [() | [Notice _] <- answers]) 30
+    , equal "20 of them are a NOTICE" (length [() | [Notice _] <- answers]) 20
     , equal "10 of them refuse an event" (length [() | [Answer _ False _] <- answers]) 10
-    , equal "10 of them refuse a request" (length [() | [Closed _ _] <- answers]) 10
+    , equal "a request with a very long name still gets CLOSED" (length [() | [Closed "a" _] <- answers]) 10
+    , equal "a request with too big filters too" (length [() | [Closed "b" _] <- answers]) 10
     ]
   where
     wrongId =
