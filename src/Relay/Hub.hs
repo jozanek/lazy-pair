@@ -92,6 +92,12 @@ maxStored = 500
 maxWaitingAnswers :: Int
 maxWaitingAnswers = 2
 
+-- | The network gets at most this many messages at once. It prepares all of them before it sends the first one.
+-- Measured with a client that does not read, and events of 500 KB: 10 hold 3 MB, 50 hold 24 MB.
+-- One at a time needs even less memory, but small events then need twice the time.
+maxPiece :: Int
+maxPiece = 10
+
 -- | @newRelay config keep store@ starts with the events of this store. It calls @keep@ for each new event,
 -- before it tells anybody about the event. The store that @keep@ gets has this event already.
 -- If @keep@ throws an 'IOException', the relay does not take the event.
@@ -117,18 +123,18 @@ disconnect relay client = atomically (modifyTVar' relay.clients (Map.delete clie
 
 -- | Waits for the next messages to this client.
 --
--- An answer with stored events comes in pieces, and its rest stays the first in the queue. While the network
--- sends messages, it needs much more memory for each of them than this list.
+-- A long list comes in pieces, see 'maxPiece'. Its rest stays the first in the queue.
 nextMessages :: Client -> IO [RelayMessage]
 nextMessages client = atomically $ do
   next <- readTBQueue client.outgoing
   case next of
-    Other messages -> pure messages
-    Stored messages -> do
-      let (piece, rest) = splitAt 50 messages
-      if null rest
-        then modifyTVar' client.waitingAnswers (subtract 1) -- only here. When a subscription ends, its answer still waits.
-        else unGetTBQueue client.outgoing (Stored rest)
+    Other messages -> takePiece Other messages (pure ())
+    -- The answer counts until here. When its subscription ends, it still waits.
+    Stored messages -> takePiece Stored messages (modifyTVar' client.waitingAnswers (subtract 1))
+  where
+    takePiece kind messages afterLast = do
+      let (piece, rest) = splitAt maxPiece messages
+      if null rest then afterLast else unGetTBQueue client.outgoing (kind rest)
       pure piece
 
 -- | Returns when the client did not read its messages for so long that its queue is full.

@@ -45,7 +45,7 @@ serverTests =
 
 -- | These tests look at the memory of the whole program, so nothing else may run at the same time.
 memoryTests :: IO (String, [Test])
-memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewFilters, forgetsOldFilters, forgetsWrongMessages]
+memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewLiveEvents, holdsFewFilters, forgetsOldFilters, forgetsWrongMessages]
 
 -- * The scenarios
 
@@ -125,11 +125,13 @@ keepsOrder = do
   receive relay reader (requestWith "{}" "a")
   first <- nextMessages reader
   receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON note2]))
-  rest <- concat <$> replicateM 3 (nextMessages reader)
+  rest <- messagesFor reader (length expected - length first)
   pure
     [ check "a long answer comes in pieces" (length first < 120)
-    , equal "a new event comes after the whole answer" (first ++ rest) (map (Found "a") (reverse (notes 120)) ++ [EndOfStored "a", Found "a" note2])
+    , equal "a new event comes after the whole answer" (first ++ rest) expected
     ]
+  where
+    expected = map (Found "a") (reverse (notes 120)) ++ [EndOfStored "a", Found "a" note2]
 
 answersEvents :: IO [Test]
 answersEvents = withRelay $ \port -> client port $ \writer -> do
@@ -379,6 +381,26 @@ holdsFewAnswers = do
   where
     limit = 20000000
 
+-- | This client has 200 subscriptions and reads nothing. One event of the owner matches all of them,
+-- so the relay must send 80 MB.
+holdsFewLiveEvents :: IO [Test]
+holdsFewLiveEvents = do
+  relay <- relayInMemory
+  bytes <- evaluate (Lazy.toStrict (encode [String "EVENT", toJSON (event alice 1 1000 [] (T.replicate 400000 "a"))]))
+  serving relay $ \port -> client port $ \slow -> do
+    forM_ [1 .. 200 :: Int] $ \n -> request slow (T.pack (show n)) [[]] >> hear slow
+    before <- calmBytes
+    writer <- connect relay
+    receive relay writer bytes
+    most <- mostBytes (before + limit)
+    first <- hear slow
+    pure
+      [ lessThan "a live event for 200 subscriptions holds less than 10 MB" limit (most - before)
+      , equal "and it arrives" (take 1 (start first)) ["EVENT"]
+      ]
+  where
+    limit = 10000000
+
 -- | This client reads everything, but it asks with the biggest filters that fit into a message.
 -- Without a limit, its filters need more than 150 MB.
 holdsFewFilters :: IO [Test]
@@ -447,6 +469,12 @@ forgetsWrongMessages = do
     name = "[\"REQ\",\"a\",{\"" <> B8.replicate 300000 'a' <> "\":1}]"
 
 -- * Helpers
+
+-- | Takes pieces from the queue until there are this many messages.
+messagesFor :: Client -> Int -> IO [RelayMessage]
+messagesFor reader count
+  | count <= 0 = pure []
+  | otherwise = nextMessages reader >>= \piece -> (piece ++) <$> messagesFor reader (count - length piece)
 
 -- | A request as text, so that it needs little memory.
 requestWith :: B.ByteString -> B.ByteString -> B.ByteString
