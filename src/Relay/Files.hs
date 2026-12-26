@@ -29,7 +29,7 @@ import Relay.Store
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, IOMode (..), hClose, openFile)
-import System.IO.Error (fullErrorType, ioeGetFileName, ioeSetErrorString, ioeSetFileName, mkIOError)
+import System.IO.Error (fullErrorType, ioeSetErrorString, ioeSetFileName, mkIOError, modifyIOError)
 import System.Posix (Fd (..))
 import System.Posix qualified as Posix
 import System.Posix.IO.ByteString (fdWrite)
@@ -62,6 +62,10 @@ withFiles = withFilesAndClock getMonotonicTime -- not the time of day, because t
 -- | The clock gives the time in seconds. Only the tests use another one, so that they do not have to wait.
 withFilesAndClock :: IO Double -> (String -> IO ()) -> FilePath -> Config -> (Files -> Store -> IO a) -> IO a
 withFilesAndClock clock say folder config use = bracket (lockFolder folder) hClose $ \_ -> do
+  -- A hard stop can leave new files that are not complete, and they can fill the disk. The old files still have
+  -- their places then, so the new ones can go. This comes first, because the repair of a last line can need the space.
+  -- To empty them later is not enough: a full APFS disk can refuse that.
+  mapM_ (ignoreErrors . removeFile . newPath) [minePath, inboxPath, deletedPath folder]
   mineEvents <- reverse <$> load say minePath addMine []
   deleted <- load say (deletedPath folder) (\ids eventId -> pure (eventId : ids)) []
   let withMine = foldl' (flip save) (rememberDeleted deleted (emptyStore config)) mineEvents
@@ -160,14 +164,9 @@ clean say what path count kept store = when (removed > 0) $ do
 -- But the big file is complete before that. If there is no space for it, the relay refuses the newest event,
 -- and a refused request must not delete anything at the next start.
 replaceEvents :: FilePath -> [Event] -> Store -> IO Fd
-replaceEvents path events store = do
-  -- A hard stop can leave these files, and they can fill the disk. No event is only in them, so they can go.
-  -- To empty them is not enough: a full APFS disk can refuse that. Both go first, because one can need the space
-  -- of the other.
-  mapM_ (ignoreErrors . removeFile . newPath) [path, deletedPath folder]
-  replaceFile path events $ unless (null deleted) $ do
-    replaceFile (deletedPath folder) deleted (pure ()) >>= Posix.closeFd
-    syncFolder folder
+replaceEvents path events store = replaceFile path events $ unless (null deleted) $ do
+  replaceFile (deletedPath folder) deleted (pure ()) >>= Posix.closeFd
+  syncFolder folder
   where
     deleted = deletedByAuthors store
     folder = takeDirectory path
@@ -182,9 +181,11 @@ replaceFile path items finish = do
   mode <- if exists then Posix.fileMode <$> Posix.getFileStatus path else pure onlyUser
   bracketOnError (Posix.openFd new Posix.WriteOnly appending {Posix.trunc = True}) giveUp $ \fd -> do
     Posix.setFdMode fd mode
-    -- Writes blocks of many lines. One write for each event takes three times as long.
-    mapM_ (writeAll fd) (Lazy.toChunks (toLazyByteString (foldMap toLine items)))
-    sync fd
+    -- The error of a write does not have the name of the file.
+    modifyIOError (`ioeSetFileName` new) $ do
+      -- Writes blocks of many lines. One write for each event takes three times as long.
+      mapM_ (writeAll fd) (Lazy.toChunks (toLazyByteString (foldMap toLine items)))
+      sync fd
     finish
     renameFile new path
     pure fd
@@ -251,11 +252,10 @@ makeRoomInFile files store = do
   now <- files.clock
   next <- readIORef files.nextTry
   when (now < next) $ throwIO (ioeSetErrorString (mkIOError fullErrorType "" Nothing (Just files.inboxPath)) tooEarly)
-  replaceEvents files.inboxPath (inboxEvents store) store `catch` \problem -> do
+  replaceEvents files.inboxPath (inboxEvents store) store `catch` \(problem :: IOException) -> do
     failed <- files.clock
     writeIORef files.nextTry (failed + pause)
-    -- An error of a write does not have the name of the file.
-    throwIO (maybe (ioeSetFileName problem files.inboxPath) (const problem) (ioeGetFileName problem))
+    throwIO problem
   where
     tooEarly = "the file is full, and the last try to make room failed. The relay tries again after one minute"
 
