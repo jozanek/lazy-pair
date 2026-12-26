@@ -5,7 +5,7 @@ import Check
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (cancel, mapConcurrently, withAsync)
 import Control.Exception (IOException, bracket, bracket_, try, uninterruptibleMask_)
-import Control.Monad (forM, replicateM, when)
+import Control.Monad (forM, forM_, replicateM, when)
 import Data.Aeson
 import Data.Bits ((.&.))
 import Data.ByteString qualified as B
@@ -25,10 +25,10 @@ import Relay.Config
 import Relay.Files
 import Relay.Hub
 import Relay.Store
-import System.Directory (createDirectory, getTemporaryDirectory, removeDirectory, removeDirectoryRecursive)
+import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, removeDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
-import System.Posix (FileMode, fileMode, fileSize, getFileStatus)
+import System.Posix (FileMode, createLink, fileMode, fileSize, getFileStatus)
 import System.Posix.Resource
 import System.Posix.Signals (Handler (Ignore), fileSizeLimitExceeded, installHandler)
 import System.Posix.Temp (mkdtemp)
@@ -57,6 +57,8 @@ filesTests = do
       , cleansFullInbox
       , keepsDeletedAway
       , survivesFailedCleanup
+      , deletesOldNewFiles
+      , tellsFirstDrop
       , forgetsRefusedRequest
       , savesDeletedIdsFirst
       , cleansWithoutTerminal
@@ -320,7 +322,7 @@ cleansFullInbox folder = do
   pure
     [ equal "the file is never bigger than its limit, and the relay does not clean it for each event" sizes $
         map (* lineSize) ([1 .. 20] ++ concat (replicate 10 [18, 19, 20]))
-    , equal "the relay says so each time" (length said) 10
+    , equal "the relay says so each time" (length (filter ("was full" `isInfixOf`) said)) 10
     , equal "the newest arrivals stay in memory, no matter which time they have" live (map idText (drop 32 replies))
     , equal "the file has them in the order of arrival" (drop 2 ids) (map idText (drop 32 replies))
     , equal "only the user can read the new file" mode 0o600
@@ -349,24 +351,71 @@ keepsDeletedAway folder = do
     request = event bob 5 2 [deletes bad] ""
     blocked = Answer bad.eventId False "blocked: this event was deleted"
 
+-- | With a full disk, a try to clean the file can take long, and the owner's notes wait for it.
+-- So the relay must not try again for each new event.
 survivesFailedCleanup :: FilePath -> IO [Test]
 survivesFailedCleanup folder = do
-  ((refused, during, unchanged, accepted), _) <- sessionWith small folder $ \relay _ -> do
+  time <- newIORef 1000
+  ((refused, during, tooEarly, own, unchanged, accepted), _) <- sessionWithClock (readIORef time) small folder $ \relay _ -> do
     mapM_ (publish relay) (take 20 smallReplies)
     before <- B.readFile (inbox folder)
     (refused, during) <- cannotReplace (inbox folder) ((,) <$> publish relay next <*> everything relay)
+    -- From here on, a cleanup would work.
+    tooEarly <- forM [1000, 1059] $ \now -> writeIORef time now >> publish relay next
+    own <- publish relay note
     after <- B.readFile (inbox folder)
+    writeIORef time 1060
     accepted <- publish relay next
-    pure (refused, length during, after == before, accepted)
+    pure (refused, length during, tooEarly, own, after == before, accepted)
   ids <- idsIn (inbox folder)
   pure
-    [ equal "if the cleanup fails, the relay refuses the event" refused [Answer next.eventId False "error: the relay could not save this event"]
+    [ equal "if the cleanup fails, the relay refuses the event" refused noRoom
+    , equal "in the next minute, it does not try the cleanup again" tooEarly [noRoom, noRoom]
+    , equal "but it takes the owner's note" own [Answer note.eventId True ""]
     , equal "nothing else changes" (during, unchanged) (18, True)
-    , equal "the relay takes the event when the cleanup works again" accepted [Answer next.eventId True ""]
+    , equal "after the minute, the relay takes the event" accepted [Answer next.eventId True ""]
     , equal "then the event is in the file" (length ids, last ids) (18, idText next)
     ]
   where
     next = smallReply 21
+    note = event alice 1 1 [] "note"
+    noRoom = [Answer next.eventId False "error: the relay could not save this event"]
+
+-- | A hard stop during a cleanup leaves the new files. A full disk can refuse to empty them,
+-- so the relay must delete them. Each file has a second name here, which shows the difference.
+deletesOldNewFiles :: FilePath -> IO [Test]
+deletesOldNewFiles folder = do
+  _ <- sessionWith small folder $ \relay _ -> mapM_ (publish relay) [bad, event bob 5 2 [deletes bad] ""]
+  B.writeFile (deleted ++ ".new") "from a crash"
+  (_, failed) <- cannotReplace (inbox folder) start
+  leftWithoutSpace <- doesFileExist (deleted ++ ".new")
+  forM_ files $ \path -> do
+    B.writeFile (path ++ ".new") "from a crash"
+    createLink (path ++ ".new") (path ++ ".second-name")
+  (_, cleaned) <- start
+  left <- mapM (doesFileExist . (++ ".new")) files
+  old <- mapM (B.readFile . (++ ".second-name")) files
+  pure
+    [ check "both cleanups run at the start" (any ("Could not remove" `isInfixOf`) failed && any ("Removed 1 " `isInfixOf`) cleaned)
+    , equal "the relay deletes the new files of a crash, and does not write into them" (old, left) (["from a crash", "from a crash"], [False, False])
+    , check "if the first new file has no space, the second one is gone too" (not leftWithoutSpace)
+    ]
+  where
+    bad = event bob 1 1 [to alice] "a bad reply"
+    deleted = folder </> "deleted.jsonl"
+    files = [inbox folder, deleted]
+    start = sessionWith small folder (\_ _ -> pure ())
+
+-- | The memory has room for 18 replies.
+tellsFirstDrop :: FilePath -> IO [Test]
+tellsFirstDrop folder = do
+  told <- forM [bad : request : take 17 smallReplies, take 2 (drop 17 smallReplies), take 1 (drop 19 smallReplies)] $ \events -> do
+    (_, said) <- sessionWith small folder $ \relay _ -> mapM_ (publish relay) events
+    pure (length (filter ("no more room" `isInfixOf`) said))
+  pure [equal "after each start, the relay says once that it drops events, but not for a deleted event" told [0, 1, 1]]
+  where
+    bad = event bob 1 1 [to alice] "a bad reply"
+    request = event bob 5 2 [deletes bad] ""
 
 -- | The author hears that the request failed, so it must not have an effect later.
 forgetsRefusedRequest :: FilePath -> IO [Test]
@@ -451,9 +500,13 @@ session :: FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
 session = sessionWith config
 
 sessionWith :: Config -> FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
-sessionWith settings folder use = do
+sessionWith = sessionWithClock (pure 0)
+
+-- | The clock gives the time in seconds.
+sessionWithClock :: IO Double -> Config -> FilePath -> (Relay -> Store -> IO a) -> IO (a, [String])
+sessionWithClock clock settings folder use = do
   said <- newIORef []
-  result <- withFiles (\line -> modifyIORef said (line :)) folder settings $ \files store -> do
+  result <- withFilesAndClock clock (\line -> modifyIORef said (line :)) folder settings $ \files store -> do
     relay <- newRelay settings (append files) store
     use relay store
   (,) result <$> readIORef said

@@ -3,6 +3,7 @@
 module Relay.Files
   ( Files
   , withFiles
+  , withFilesAndClock
   , append
   , Problem (..)
   ) where
@@ -16,8 +17,10 @@ import Data.ByteString qualified as B
 import Data.ByteString.Builder (Builder, toLazyByteString)
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Foldable (for_)
 import Data.IORef
 import Foreign.C (CInt (..), throwErrnoIfMinus1Retry_)
+import GHC.Clock (getMonotonicTime)
 import GHC.IO.Handle.Lock (LockMode (..), hTryLock)
 import Nostr.Event
 import Relay.Access (File (..))
@@ -26,6 +29,7 @@ import Relay.Store
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (Handle, IOMode (..), hClose, openFile)
+import System.IO.Error (fullErrorType, ioeGetFileName, ioeSetErrorString, ioeSetFileName, mkIOError)
 import System.Posix (Fd (..))
 import System.Posix qualified as Posix
 import System.Posix.IO.ByteString (fdWrite)
@@ -35,8 +39,11 @@ data Files = Files
   { mine :: !Fd
   , inbox :: !(IORef Fd) -- a new file takes its place when it is full
   , inboxPath :: !FilePath
+  , nextTry :: !(IORef Double) -- before this time, the relay does not write a full inbox again
+  , arrived :: !(IORef (Maybe Int)) -- the arrivals in the store, until 'tellFirstDrop' told the owner
   , config :: !Config
   , say :: !(String -> IO ())
+  , clock :: !(IO Double)
   }
 
 -- | The relay cannot start with this folder. The text is for its owner.
@@ -50,7 +57,11 @@ foreign import ccall safe "lazy_pair_sync" c_sync :: CInt -> IO CInt
 -- It repairs the end of a file after a crash. It removes deleted events, and events from others that have no room.
 -- @say@ gets a line of text for each change.
 withFiles :: (String -> IO ()) -> FilePath -> Config -> (Files -> Store -> IO a) -> IO a
-withFiles say folder config use = bracket (lockFolder folder) hClose $ \_ -> do
+withFiles = withFilesAndClock getMonotonicTime -- not the time of day, because that can jump
+
+-- | The clock gives the time in seconds. Only the tests use another one, so that they do not have to wait.
+withFilesAndClock :: IO Double -> (String -> IO ()) -> FilePath -> Config -> (Files -> Store -> IO a) -> IO a
+withFilesAndClock clock say folder config use = bracket (lockFolder folder) hClose $ \_ -> do
   mineEvents <- reverse <$> load say minePath addMine []
   deleted <- load say (deletedPath folder) (\ids eventId -> pure (eventId : ids)) []
   let withMine = foldl' (flip save) (rememberDeleted deleted (emptyStore config)) mineEvents
@@ -65,7 +76,9 @@ withFiles say folder config use = bracket (lockFolder folder) hClose $ \_ -> do
       -- When its client sends it again, the answer is only "duplicate", so this is the last chance.
       sync mine
       syncFolder folder -- because the files can be new
-      use Files {mine, inbox, inboxPath, config, say} store
+      nextTry <- newIORef 0
+      arrived <- newIORef $! Just $! arrivalCount store
+      use Files {mine, inbox, inboxPath, nextTry, arrived, config, say, clock} store
   where
     minePath = folder </> "mine.jsonl"
     inboxPath = folder </> "inbox.jsonl"
@@ -109,14 +122,18 @@ load say path step start = do
     _ | B.null end -> pure result
     -- Somebody edited the file, and only the end of the line is missing.
     Right item -> do
-      B.appendFile path "\n"
+      repair (B.appendFile path "\n")
       step result item
     -- A crash left a part of a line.
     Left _ -> do
-      Posix.setFileSize path (fromIntegral (B.length complete))
+      repair (Posix.setFileSize path (fromIntegral (B.length complete)))
       say ("Removed an incomplete last line (" ++ show (B.length end) ++ " bytes) from " ++ path)
       pure result
   where
+    -- A full disk can refuse this. Then the relay must not start: a new event would go to the end of this line.
+    repair action = action `catch` \problem ->
+      throwIO . Problem $
+        "Cannot repair the last line of a file: " ++ displayException (problem :: IOException) ++ "\nIf the disk is full, make some space, then start again."
     readLine result (number, line) = case eitherDecodeStrict line of
       Right item -> step result item
       Left reason ->
@@ -143,9 +160,14 @@ clean say what path count kept store = when (removed > 0) $ do
 -- But the big file is complete before that. If there is no space for it, the relay refuses the newest event,
 -- and a refused request must not delete anything at the next start.
 replaceEvents :: FilePath -> [Event] -> Store -> IO Fd
-replaceEvents path events store = replaceFile path events $ unless (null deleted) $ do
-  replaceFile (deletedPath folder) deleted (pure ()) >>= Posix.closeFd
-  syncFolder folder
+replaceEvents path events store = do
+  -- A hard stop can leave these files, and they can fill the disk. No event is only in them, so they can go.
+  -- To empty them is not enough: a full APFS disk can refuse that. Both go first, because one can need the space
+  -- of the other.
+  mapM_ (ignoreErrors . removeFile . newPath) [path, deletedPath folder]
+  replaceFile path events $ unless (null deleted) $ do
+    replaceFile (deletedPath folder) deleted (pure ()) >>= Posix.closeFd
+    syncFolder folder
   where
     deleted = deletedByAuthors store
     folder = takeDirectory path
@@ -167,8 +189,12 @@ replaceFile path items finish = do
     renameFile new path
     pure fd
   where
-    new = path ++ ".new"
+    new = newPath path
     giveUp fd = Posix.closeFd fd >> ignoreErrors (removeFile new)
+
+-- | A new file has this name until it is complete.
+newPath :: FilePath -> FilePath
+newPath path = path ++ ".new"
 
 ignoreErrors :: IO () -> IO ()
 ignoreErrors action = action `catch` \(_ :: IOException) -> pure ()
@@ -193,10 +219,11 @@ onlyUser = 0o600
 -- An event of the owner is safe from a power loss when this returns. For the events of others,
 -- the system decides when it writes them to the disk. So a single event from a stranger does not keep the disk busy.
 -- But when the file for others is full, the relay writes and syncs up to 90 MB. This can happen again after 10 MB.
+-- If the disk has no space for that, see 'pause'.
 append :: Files -> File -> Event -> Store -> IO ()
 append files file event store = case file of
   Mine -> appendLine files.mine line (sync files.mine)
-  Inbox -> appendToInbox files line store
+  Inbox -> appendToInbox files line store >> tellFirstDrop files store
   where
     line = Lazy.toStrict (toLazyByteString (toLine event))
 
@@ -210,12 +237,47 @@ appendToInbox files line store = do
   if fromIntegral before + B.length line <= files.config.maxInbox
     then appendLine old line (pure ())
     else do
-      new <- replaceEvents files.inboxPath (inboxEvents store) store
+      new <- makeRoomInFile files store
       writeIORef files.inbox new
       -- The event is in the file now. An error here must not tell the client something else.
       ignoreErrors $ do
         Posix.closeFd old
         files.say (files.inboxPath ++ " was full. The relay removed deleted events and the oldest events from it.")
+
+-- | Writes the inbox again from the store. If this fails, the next calls fail at once for some time.
+-- The owner's notes wait during a try. Without the pause, they would wait for one try after the other.
+makeRoomInFile :: Files -> Store -> IO Fd
+makeRoomInFile files store = do
+  now <- files.clock
+  next <- readIORef files.nextTry
+  when (now < next) $ throwIO (ioeSetErrorString (mkIOError fullErrorType "" Nothing (Just files.inboxPath)) tooEarly)
+  replaceEvents files.inboxPath (inboxEvents store) store `catch` \problem -> do
+    failed <- files.clock
+    writeIORef files.nextTry (failed + pause)
+    -- An error of a write does not have the name of the file.
+    throwIO (maybe (ioeSetFileName problem files.inboxPath) (const problem) (ioeGetFileName problem))
+  where
+    tooEarly = "the file is full, and the last try to make room failed. The relay tries again after one minute"
+
+-- | The relay waits for this many seconds after a failed try to write the inbox again. A try can take half a second
+-- and write 90 MB, so with this pause it uses less than 1 % of the time. And when the disk has space again,
+-- the relay refuses events from others for one more minute at most.
+pause :: Double
+pause = 60
+
+-- | Tells the owner when events from others have no more room, but only the first time after a start.
+-- Each new event adds one arrival. So if the number does not grow, the store dropped the oldest ones.
+tellFirstDrop :: Files -> Store -> IO ()
+tellFirstDrop files store = do
+  arrived <- readIORef files.arrived
+  for_ arrived $ \before -> do
+    let now = arrivalCount store
+    if now > before
+      then writeIORef files.arrived (Just now)
+      else do
+        writeIORef files.arrived Nothing
+        -- The event is in the file already, so an error here must not reach the client.
+        ignoreErrors (files.say "There is no more room for events from others. From now on, the oldest ones go when new ones come.")
 
 appendLine :: Fd -> ByteString -> IO () -> IO ()
 appendLine fd line finish = do
