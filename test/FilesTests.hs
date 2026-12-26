@@ -11,7 +11,7 @@ import Data.Bits ((.&.))
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
-import Data.Either (isLeft)
+import Data.Either (fromRight, isLeft)
 import Data.IORef
 import Data.List (isInfixOf, isPrefixOf)
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -54,6 +54,7 @@ filesTests = do
       , finishesForLeavingClient
       , survivesFailure
       , saysProblemOnce
+      , answersWithoutTerminal
       , hidesFiles
       , cleansFullInbox
       , keepsDeletedAway
@@ -332,6 +333,26 @@ saysProblemOnce _ = do
   where
     line text = "Problem: user error (" ++ text ++ ")"
     numbers = map show [1 .. 100 :: Int]
+
+-- | For example, the log file is on the same full disk.
+answersWithoutTerminal :: FilePath -> IO [Test]
+answersWithoutTerminal _ = do
+  works <- newIORef False
+  said <- newIORef []
+  let failing = ioError (userError "a test, not a real problem")
+      say line = readIORef works >>= \ok -> if ok then modifyIORef said (line :) else failing
+  relay <- newRelayWith (pure 0) say config (\_ _ _ -> failing) (emptyStore config)
+  answer <- try @IOException (publish relay note)
+  writeIORef works True
+  _ <- publish relay note
+  later <- readIORef said
+  pure
+    [ equal "a client gets its answer, also if the relay cannot print the problem" (fromRight [] answer) $
+        [Answer note.eventId False "error: the relay could not save this event"]
+    , equal "the relay prints the problem when this works again, without waiting for a minute" (length later) 1
+    ]
+  where
+    note = event alice 1 1 [] "note"
 
 hidesFiles :: FilePath -> IO [Test]
 hidesFiles folder = do
