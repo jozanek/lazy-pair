@@ -314,13 +314,18 @@ send client messages =
 -- cause a problem again and again, and a log file with all these lines could fill the disk.
 --
 -- The relay remembers only the last ten lines, so strangers cannot fill the memory either.
+--
+-- The relay can fail to print the line, for example because the log file is on the same full disk. This must not
+-- stop the relay or end a connection. The relay does not remember this line, so it tries again the next time.
 report :: Exception e => Relay -> e -> IO ()
 report relay problem = modifyMVar_ relay.lastLines $ \earlier -> do
   now <- relay.clock
   if or [now - time < 60 | (time, old) <- earlier, old == line]
     then pure earlier
     else do
-      relay.say line
-      pure (take 10 ((now, line) : earlier))
+      printed <- try (relay.say line)
+      pure $ case printed of
+        Right () -> take 10 ((now, line) : earlier)
+        Left (_ :: IOException) -> earlier
   where
     line = "Problem: " ++ displayException problem

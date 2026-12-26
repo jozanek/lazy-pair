@@ -38,6 +38,7 @@ serverTests =
     , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
     , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
+    , group "Two problems at once" [servesWithoutTerminal]
     ]
   where
     -- Each scenario has its own relay, so they can all run at the same time.
@@ -313,6 +314,17 @@ endsSlowConnection = withRelay $ \port -> client port $ \slow -> do
     countUntilClosed c n = do
       message <- unlessEnded (WS.receiveData c :: IO Lazy.ByteString)
       maybe (pure n) (const (countUntilClosed c (n + 1))) message
+
+-- | This socket does not listen, so the relay cannot accept a connection. And it cannot print this problem.
+servesWithoutTerminal :: IO [Test]
+servesWithoutTerminal = do
+  relay <- newRelayWith (pure 0) cannotPrint config (\_ _ _ -> pure ()) (emptyStore config)
+  stillRuns <- bracket (Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol) Socket.close $ \socket ->
+    unlessEnded (timeout 300000 (serve relay socket :: IO ()))
+  pure [equal "the relay does not stop when it can neither accept a connection nor print the problem" stillRuns (Just Nothing)]
+  where
+    config = newConfig (key alice)
+    cannotPrint _ = ioError (userError "a test, not a real problem")
 
 -- | Four clients write while twelve others arrive. Each reader must get each event exactly once,
 -- no matter if the event was already stored or came live.
