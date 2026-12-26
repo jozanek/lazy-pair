@@ -46,9 +46,15 @@ data Client = Client
   , logins :: !(TVar (Set PubKey)) -- always empty until the relay knows AUTH
   , subscriptions :: !(TVar (Map SubId [Filter]))
   , sent :: !(TVar [Double]) -- when its last events came, for 'countEvent'
-  , outgoing :: !(TBQueue [RelayMessage]) -- everything that the relay sends to this client
+  , outgoing :: !(TBQueue Outgoing) -- everything that the relay sends to this client
+  , waitingAnswers :: !(TVar Int) -- the number of 'Stored' in the queue
   , tooSlow :: !(TVar Bool)
   }
+
+-- | One place in the queue of a client.
+data Outgoing
+  = Stored [RelayMessage] -- the answer to a request. It can have 50,000 events, see 'maxWaitingAnswers'.
+  | Other [RelayMessage]
 
 -- | A client can have this many subscriptions, and this many filters in each.
 maxSubscriptions, maxFilters :: Int
@@ -58,6 +64,11 @@ maxFilters = 100
 -- | One filter returns at most this many stored events. A client asks for older ones with @until@.
 maxStored :: Int
 maxStored = 500
+
+-- | At most this many answers with stored events wait for each client. The next search starts when the client
+-- has read enough. A client that never reads would fill the memory with answers.
+maxWaitingAnswers :: Int
+maxWaitingAnswers = 2
 
 -- | @newRelay config keep store@ starts with the events of this store. It calls @keep@ for each new event,
 -- before it tells anybody about the event. The store that @keep@ gets has this event already.
@@ -69,7 +80,13 @@ connect :: Relay -> IO Client
 connect relay = do
   name <- newUnique
   client <-
-    Client name <$> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO [] <*> newTBQueueIO 1000 <*> newTVarIO False
+    Client name
+      <$> newTVarIO Set.empty
+      <*> newTVarIO Map.empty
+      <*> newTVarIO []
+      <*> newTBQueueIO 1000
+      <*> newTVarIO 0
+      <*> newTVarIO False
   atomically (modifyTVar' relay.clients (Map.insert name client))
   pure client
 
@@ -78,7 +95,12 @@ disconnect relay client = atomically (modifyTVar' relay.clients (Map.delete clie
 
 -- | Waits for the next messages to this client.
 nextMessages :: Client -> IO [RelayMessage]
-nextMessages client = atomically (readTBQueue client.outgoing)
+nextMessages client = atomically $ do
+  next <- readTBQueue client.outgoing
+  case next of
+    Other messages -> pure messages
+    -- Nothing else makes this number smaller. When a subscription ends, its answer still waits.
+    Stored messages -> messages <$ modifyTVar' client.waitingAnswers (subtract 1)
 
 -- | Returns when the client did not read its messages for so long that its queue is full.
 waitUntilTooSlow :: Client -> IO ()
@@ -160,14 +182,23 @@ subscribe :: Relay -> Client -> SubId -> [Filter] -> STM ()
 subscribe relay client subId filters = do
   loggedIn <- readTVar client.logins
   active <- readTVar client.subscriptions
-  current <- readTVar relay.store
   case refusal loggedIn active of
     Just reason -> endSubscription client subId reason
     Nothing -> do
+      waitForPlace
+      -- Read the store only now. While a request waits for a place, a new event must not start its search again.
+      current <- readTVar relay.store
       writeTVar client.subscriptions $! Map.insert subId filters active
+      modifyTVar' client.waitingAnswers (+ 1)
       let stored = query (canRead relay.config loggedIn) (map withMaxStored filters) current
-      send client (map (Found subId) stored ++ [EndOfStored subId])
+          answer = map (Found subId) stored ++ [EndOfStored subId]
+      -- The search is complete before the answer goes to the queue. If not, the answer could keep the old store.
+      answer `seq` writeTBQueue client.outgoing (Stored answer)
   where
+    waitForPlace = do
+      waiting <- readTVar client.waitingAnswers
+      full <- isFullTBQueue client.outgoing
+      check (waiting < maxWaitingAnswers && not full)
     withMaxStored wanted = wanted {limit = Just (maybe maxStored (min maxStored) wanted.limit)}
     refusal :: Set PubKey -> Map SubId [Filter] -> Maybe Text
     refusal loggedIn active
@@ -186,7 +217,7 @@ endSubscription client subId reason = do
 
 -- | Waits while the queue is full. Only use it for the client that is served here.
 send :: Client -> [RelayMessage] -> STM ()
-send client messages = unless (null messages) (writeTBQueue client.outgoing messages)
+send client messages = unless (null messages) (writeTBQueue client.outgoing (Other messages))
 
 -- | Tells the owner about a problem, in the terminal.
 report :: Exception e => e -> IO ()

@@ -76,8 +76,8 @@ test-suite tests
     People
     ServerTests
     StoreTests
-  -- Four cores, so that clients really meet each other.
-  ghc-options:    -threaded -rtsopts -with-rtsopts=-N4
+  -- Four cores, so that clients really meet each other. With -T, the tests can see how much memory they use.
+  ghc-options:    -threaded -rtsopts "-with-rtsopts=-N4 -T"
   build-depends:
     aeson, async, base, bytestring, containers, directory, filepath, network, lazy-pair, process, text, time, unix,
     websockets

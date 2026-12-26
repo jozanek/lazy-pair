@@ -102,6 +102,7 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 | Subscriptions for each connection | 200 |
 | Filters in one request | 100 |
 | Stored events for each filter | 500 |
+| Answers with stored events that wait for a slow client | 2. The relay starts the next search when the client has read enough |
 | Waiting messages for a slow client | 1000, then its connection ends |
 
 These limits are only for events from others:
