@@ -45,7 +45,7 @@ serverTests =
 
 -- | These tests look at the memory of the whole program, so nothing else may run at the same time.
 memoryTests :: IO (String, [Test])
-memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewFilters]
+memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewFilters, forgetsOldFilters, forgetsWrongMessages]
 
 -- * The scenarios
 
@@ -387,6 +387,50 @@ holdsFewFilters = withRelay $ \port -> client port $ \c -> do
     , equal "a client can still replace one of them" replaced (eose "21")
     , equal "after CLOSE, there is room for another one" afterClose (eose "71")
     ]
+
+-- | Without a network, so that the live event waits for sure.
+forgetsOldFilters :: IO [Test]
+forgetsOldFilters = do
+  relay <- relayInMemory
+  [writer, slow] <- replicateM 2 (connect relay)
+  receive relay slow (requestWith "{}" "a")
+  before <- calmBytes
+  receive relay slow (requestWith (manyTags 30000) "b")
+  receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON note]))
+  receive relay slow "[\"CLOSE\",\"b\"]"
+  after <- liveBytes
+  waiting <- replicateM 3 (nextMessages slow)
+  pure
+    [ lessThan "a waiting live event does not keep the 3 MB of an old filter" 1000000 (after - before)
+    , equal "and it still arrives" waiting [[EndOfStored "a"], [EndOfStored "b"], [Found "a" note]]
+    ]
+
+-- | Without a network, so that the answers wait for sure.
+forgetsWrongMessages :: IO [Test]
+forgetsWrongMessages = do
+  relay <- relayInMemory
+  slow <- connect relay
+  before <- calmBytes
+  forM_ [1 .. 10 :: Int] $ \_ -> forM_ [lists, count, name, wrongId, tooBig] (receive relay slow)
+  after <- liveBytes
+  answers <- replicateM 50 (nextMessages slow)
+  pure
+    [ lessThan "50 answers to big wrong messages need less than 1 MB" 1000000 (after - before)
+    , equal "30 of them are a NOTICE" (length [() | [Notice _] <- answers]) 30
+    , equal "10 of them refuse an event" (length [() | [Answer _ False _] <- answers]) 10
+    , equal "10 of them refuse a request" (length [() | [Closed _ _] <- answers]) 10
+    ]
+  where
+    wrongId =
+      B.concat
+        [ "[\"EVENT\",{\"id\":\"" <> B8.replicate 64 '0' <> "\",\"pubkey\":\"" <> B8.replicate 64 '1'
+        , "\",\"created_at\":1,\"kind\":1,\"content\":\"\",\"sig\":\"" <> B8.replicate 128 '2'
+        , "\",\"tags\":[" <> B.intercalate "," (replicate 50000 "[\"p\"]") <> "]}]"
+        ]
+    tooBig = requestWith (manyTags 60000) "b"
+    lists = "[\"EVENT\",[" <> B.intercalate "," (replicate 100000 "[]") <> "]]"
+    count = "[\"COUNT\",\"" <> B8.replicate 300000 'a' <> "\"]"
+    name = "[\"REQ\",\"a\",{\"" <> B8.replicate 300000 'a' <> "\":1}]"
 
 -- * Helpers
 
