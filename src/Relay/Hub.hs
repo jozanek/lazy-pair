@@ -89,7 +89,7 @@ maxStored = 500
 
 -- | At most this many answers with stored events wait for each client, together with the one that the relay sends
 -- now. The next search starts when the client has read enough. Without this, a client that never reads would fill
--- the memory with answers.
+-- the memory with answers. While a request waits, the relay reads nothing else from this client, not even a pong.
 maxWaitingAnswers :: Int
 maxWaitingAnswers = 2
 
