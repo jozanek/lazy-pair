@@ -514,8 +514,15 @@ sessionWithClock clock settings folder use = do
 problemOf :: IO a -> IO String
 problemOf action = either (\(Problem text) -> text) (const "no problem") <$> try action
 
+-- | Returns the whole answer. A long one comes in pieces, and only the last piece does not end with an event.
 ask :: Relay -> Client -> Value -> IO [RelayMessage]
-ask relay client message = receive relay client (Lazy.toStrict (encode message)) >> hear client
+ask relay client message = receive relay client (Lazy.toStrict (encode message)) >> pieces
+  where
+    pieces = do
+      piece <- hear client
+      case reverse piece of
+        Found _ _ : _ -> (piece ++) <$> pieces
+        _ -> pure piece
 
 -- | The next messages. It never waits for more than five seconds.
 hear :: Client -> IO [RelayMessage]
