@@ -56,7 +56,9 @@ executable lazy-pair
   import:         shared
   hs-source-dirs: app
   main-is:        Main.hs
-  ghc-options:    -threaded
+  -- This collector needs less memory, and its pauses are short. -Iw60: at most one collection in a minute while
+  -- the relay waits. The quotes must be around the whole word. If not, the program builds, but it does not start.
+  ghc-options:    -threaded "-with-rtsopts=--nonmoving-gc -Iw60"
   build-depends:  base, network, lazy-pair, text, websockets
 
 test-suite tests
