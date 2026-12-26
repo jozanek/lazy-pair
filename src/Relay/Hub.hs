@@ -16,6 +16,7 @@ import Control.Concurrent.STM
 import Control.Exception (Exception (..), IOException, evaluate, mask_, try)
 import Control.Monad (unless)
 import Data.ByteString (ByteString)
+import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (for_)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -132,16 +133,30 @@ receive relay client bytes = case readMessage bytes of
   Right (Publish event) -> do
     tooFast <- isTooFast relay event client
     answer <- if tooFast then pure (Answer event.eventId False slowDown) else publish relay event client
-    atomically (send client [answer])
+    small <- evaluate (makeSmall answer)
+    atomically (send client [small])
   Right (Subscribe subId filters) -> do
     -- This also reads the filters completely. If not, they could keep the whole message in memory.
     room <- evaluate (sum (map filterRoom filters))
     atomically (subscribe relay client subId Subscription {filters, room})
   Right (Unsubscribe subId) -> atomically (unsubscribe client subId)
-  Left (Closed subId reason) -> atomically (endSubscription client subId reason)
-  Left answer -> atomically (send client [answer])
+  Left answer -> do
+    small <- evaluate (makeSmall answer)
+    atomically $ do
+      -- After CLOSED, an older subscription with this ID must not send events either.
+      case answer of
+        Closed subId _ -> unsubscribe client subId
+        _ -> pure ()
+      send client [small]
   where
     slowDown = "rate-limited: this relay takes at most 30 events in a minute, try again later"
+
+-- | An answer can keep the whole message of the client in memory: its ID or its text is not computed yet,
+-- or it repeats a very long name. The result is complete and short, so many of them can wait.
+makeSmall :: RelayMessage -> RelayMessage
+makeSmall answer
+  | Lazy.length (writeMessage answer) <= 1000 = answer -- this computes the whole text
+  | otherwise = Notice "invalid: this message has a name that is too long"
 
 -- | Counts the event, if there is a limit for it. An event that is too fast does not count,
 -- so a client that tries again and again still gets its 30 events in a minute.
@@ -241,8 +256,12 @@ endSubscription client subId reason = do
   send client [Closed subId reason]
 
 -- | Waits while the queue is full. Only use it for the client that is served here.
+--
+-- The list is complete before it goes to the queue. If not, the rest of a list from 'sendToReaders' would keep
+-- the filters that the client had at that moment.
 send :: Client -> [RelayMessage] -> STM ()
-send client messages = unless (null messages) (writeTBQueue client.outgoing (Other messages))
+send client messages =
+  unless (null messages) $ foldr seq () messages `seq` writeTBQueue client.outgoing (Other messages)
 
 -- | Tells the owner about a problem, in the terminal.
 report :: Exception e => e -> IO ()
