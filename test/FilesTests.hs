@@ -28,6 +28,7 @@ import Relay.Store
 import System.Directory (createDirectory, doesFileExist, getTemporaryDirectory, removeDirectory, removeDirectoryRecursive)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
+import System.IO.Error (ioeGetFileName)
 import System.Posix (FileMode, fileMode, fileSize, getFileStatus)
 import System.Posix.Resource
 import System.Posix.Signals (Handler (Ignore), fileSizeLimitExceeded, installHandler)
@@ -253,6 +254,7 @@ undoesHalfWrite folder =
     ids <- idsIn (mine folder)
     pure
       [ check "a write that fails in the middle of a line is an error" (isLeft failed)
+      , equal "the error has the name of the file" (either ioeGetFileName (const Nothing) failed) (Just (mine folder))
       , equal "the file is the same as before" after before
       , equal "the next event gets its own line after that" ids (map idText [one, three])
       ]

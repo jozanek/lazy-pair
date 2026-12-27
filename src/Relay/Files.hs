@@ -37,6 +37,7 @@ import System.Posix.IO.ByteString (fdWrite)
 -- | Both files, open for writing.
 data Files = Files
   { mine :: !Fd
+  , minePath :: !FilePath
   , inbox :: !(IORef Fd) -- a new file takes its place when it is full
   , inboxPath :: !FilePath
   , nextTry :: !(IORef Double) -- before this time, the relay does not write a full inbox again
@@ -82,7 +83,7 @@ withFilesAndClock clock say folder config use = bracket (lockFolder folder) hClo
       syncFolder folder -- because the files can be new
       nextTry <- newIORef 0
       arrived <- newIORef $! Just $! arrivalCount store
-      use Files {mine, inbox, inboxPath, nextTry, arrived, config, say, clock} store
+      use Files {mine, minePath, inbox, inboxPath, nextTry, arrived, config, say, clock} store
   where
     minePath = folder </> "mine.jsonl"
     inboxPath = folder </> "inbox.jsonl"
@@ -223,7 +224,7 @@ onlyUser = 0o600
 -- If the disk has no space for that, see 'pause'.
 append :: Files -> File -> Event -> Store -> IO ()
 append files file event store = case file of
-  Mine -> appendLine files.mine line (sync files.mine)
+  Mine -> appendLine files.minePath files.mine line (sync files.mine)
   Inbox -> appendToInbox files line store >> tellFirstDrop files store
   where
     line = Lazy.toStrict (toLazyByteString (toLine event))
@@ -236,7 +237,7 @@ appendToInbox files line store = do
   old <- readIORef files.inbox
   before <- Posix.fileSize <$> Posix.getFdStatus old
   if fromIntegral before + B.length line <= files.config.maxInbox
-    then appendLine old line (pure ())
+    then appendLine files.inboxPath old line (pure ())
     else do
       new <- makeRoomInFile files store
       writeIORef files.inbox new
@@ -279,8 +280,11 @@ tellFirstDrop files store = do
         -- The event is in the file already, so an error here must not reach the client.
         ignoreErrors (files.say "There is no more room for events from others. From now on, the oldest ones go when new ones come.")
 
-appendLine :: Fd -> ByteString -> IO () -> IO ()
-appendLine fd line finish = do
+-- | An error of a write does not have the name of the file, so this adds the path. Without it, the owner could not see
+-- which file has the problem. And the relay does not repeat an equal line, so a problem with the owner's own events
+-- would not appear after the same problem with an event from others.
+appendLine :: FilePath -> Fd -> ByteString -> IO () -> IO ()
+appendLine path fd line finish = modifyIOError (`ioeSetFileName` path) $ do
   before <- Posix.fileSize <$> Posix.getFdStatus fd
   (writeAll fd line >> finish) `onException` Posix.setFdSize fd before
 
