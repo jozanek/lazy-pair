@@ -80,6 +80,14 @@ nak event --sec 02 -c 'spam' ws://localhost:8080
 
 The first note appears in the second terminal. The relay refuses the second one.
 
+The info page (NIP-11) shows the owner's public key, the supported NIPs and the limits:
+
+```sh
+nak relay ws://localhost:8080
+```
+
+NIP-11 has no field for the smaller limits for others, so they are only in this file (see below).
+
 ## Code
 
 | Module | What it does |
@@ -94,7 +102,8 @@ The first note appears in the second terminal. The relay refuses the second one.
 | `Relay.Access` | Who may write, how much, and who may read |
 | `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
-| `Relay.Server` | The network: WebSocket connections |
+| `Relay.Info` | The info page |
+| `Relay.Server` | The network: WebSocket connections, and the answer with the info page |
 
 The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Relay.Hub` keeps the state in STM.
 

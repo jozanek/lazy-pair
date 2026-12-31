@@ -7,17 +7,19 @@ import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
 import Control.Exception (Handler (..), IOException, bracket, catches, evaluate)
 import Control.Monad (forM_, replicateM, replicateM_)
 import Data.Aeson
+import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Pair)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
 import Data.List (sort)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Network.Socket qualified as Socket
+import Network.Socket.ByteString qualified as Socket
 import Network.WebSockets qualified as WS
 import Nostr.Event
 import Nostr.Message (RelayMessage (..))
@@ -39,6 +41,7 @@ serverTests =
     , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
     , group "Two problems at once" [servesWithoutTerminal]
+    , group "The info page" [showsInfo, tellsMessageLimit]
     ]
   where
     -- Each scenario has its own relay, so they can all run at the same time.
@@ -326,6 +329,55 @@ servesWithoutTerminal = do
     config = newConfig (key alice)
     cannotPrint _ = ioError (userError "a test, not a real problem")
 
+-- | The numbers are here again on purpose. Other tests check that the relay really has these limits.
+showsInfo :: IO [Test]
+showsInfo = withRelay $ \port -> do
+  (headers, body) <- httpGet port ["Accept: application/nostr+json"]
+  inList <- httpGet port ["accept: text/html, Application/Nostr+JSON;q=0.9"]
+  other <- httpGet port ["Accept: text/html"]
+  after <- client port nextIsMarker
+  let page = decodeStrict body :: Maybe Object
+      field name = page >>= KeyMap.lookup name
+  pure
+    [ equal "a request for the info page gets an answer" (take 1 headers) ["HTTP/1.1 200 OK"]
+    , equal "the headers name its type, and web apps may read it" (filter (`notElem` headers) expectedHeaders) []
+    , check "the headers have the right length" (("Content-Length: " <> B8.pack (show (B.length body))) `elem` headers)
+    , equal "the page names the owner" (field "pubkey") (Just (String (keyText alice)))
+    , equal "the page names the NIPs" (field "supported_nips") (Just (toJSON [int 1, 9, 11]))
+    , equal "the page has the real limits" (field "limitation") (Just limits)
+    , equal "the type can be one of many, in big letters" inList (headers, body)
+    , equal "a request for a web page gets no answer" other ([], "")
+    , check "WebSocket clients still work" after
+    ]
+  where
+    expectedHeaders =
+      [ "Content-Type: application/nostr+json"
+      , "Access-Control-Allow-Origin: *"
+      , "Access-Control-Allow-Headers: *"
+      , "Access-Control-Allow-Methods: GET"
+      ]
+    limits =
+      object
+        [ "max_message_length" .= int 524288
+        , "max_subscriptions" .= int 200
+        , "max_subid_length" .= int 64
+        , "max_limit" .= int 500
+        , "default_limit" .= int 500
+        , "created_at_upper_limit" .= int 900
+        , "restricted_writes" .= True
+        ]
+
+-- | 'limitsSize' uses events. This one checks the exact number on the info page.
+tellsMessageLimit :: IO [Test]
+tellsMessageLimit = withRelay $ \port -> do
+  let answerTo size = client port $ \c -> unlessEnded (WS.sendTextData c (B8.replicate size 'a') >> WS.receiveData c :: IO B.ByteString)
+  fits <- answerTo 524288
+  tooBig <- answerTo 524289
+  pure
+    [ check "a message with the biggest size on the info page gets an answer" (isJust fits)
+    , check "one byte more ends the connection" (isNothing tooBig)
+    ]
+
 -- | Four clients write while twelve others arrive. Each reader must get each event exactly once,
 -- no matter if the event was already stored or came live.
 losesNothing :: IO [Test]
@@ -563,6 +615,19 @@ tcp port = do
   socket <- Socket.socket Socket.AF_INET Socket.Stream Socket.defaultProtocol
   Socket.connect socket (Socket.SockAddrInet (fromIntegral port) (Socket.tupleToHostAddress (127, 0, 0, 1)))
   pure socket
+
+-- | A normal HTTP request with these headers. Returns the lines before the empty line, and the body.
+-- The relay must close the connection, so this never waits for more than five seconds.
+httpGet :: Int -> [B.ByteString] -> IO ([B.ByteString], B.ByteString)
+httpGet port headers = bracket (tcp port) Socket.close $ \socket -> do
+  Socket.sendAll socket (B.concat (map (<> "\r\n") (["GET / HTTP/1.1", "Host: localhost"] ++ headers ++ [""])))
+  answer <- timeout 5000000 (readAll socket)
+  let (top, body) = B.breakSubstring "\r\n\r\n" (fromMaybe "the relay did not close the connection" answer)
+  pure (map (B8.filter (/= '\r')) (B8.lines top), B.drop 4 body)
+  where
+    readAll socket = do
+      piece <- Socket.recv socket 4096
+      if B.null piece then pure "" else (piece <>) <$> readAll socket
 
 say :: WS.Connection -> [Value] -> IO ()
 say c = WS.sendTextData c . encode

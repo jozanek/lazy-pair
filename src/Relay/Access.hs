@@ -3,6 +3,7 @@ module Relay.Access
   ( File (..)
   , Decision (..)
   , accept
+  , maxFuture
   , isLimited
   , countEvent
   , canRead
@@ -49,7 +50,7 @@ accept config logins now store event = either id id $ do
     Left (Refuse "invalid: send a login event with AUTH")
   when (isProtected && Set.notMember event.author logins) $
     Left (Refuse "auth-required: only its author may publish this event")
-  when (event.createdAt > now + 15 * 60) $
+  when (event.createdAt > now + maxFuture) $
     Left (Refuse "invalid: the time of this event is too far in the future")
   case obstacle event store of
     Just AlreadyStored -> Left (Skip "duplicate: this event is already stored")
@@ -77,6 +78,10 @@ chooseFile config store event
     deletesOwnEvent =
       any ((== event.author) . (.author)) $
         mapMaybe (\target -> readEventId target >>= (`find` store)) (tagValues "e" event)
+
+-- | The time of an event can be this many seconds in the future, because clocks are not exact.
+maxFuture :: Int64
+maxFuture = 15 * 60
 
 -- | The owner can send bigger events, because real follow lists can have 300 KiB.
 maxFromOthers :: Int
