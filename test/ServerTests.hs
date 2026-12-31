@@ -1,28 +1,36 @@
+{-# LANGUAGE DisambiguateRecordFields #-}
+
 -- | Starts the relay on a free port and talks to it over real connections.
 module ServerTests (serverTests, memoryTests) where
 
 import Check
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
+import Control.Concurrent.STM (newTVarIO)
 import Control.Exception (Handler (..), IOException, bracket, catches, evaluate)
-import Control.Monad (forM, forM_, replicateM, replicateM_)
+import Control.Monad (forM, forM_, forever, replicateM, replicateM_, unless)
 import Data.Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Pair)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
+import Data.IORef
 import Data.Int (Int64)
-import Data.List (sort)
+import Data.List (sort, uncons)
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
 import Data.Time.Clock.POSIX (getPOSIXTime)
+import Data.Tuple (swap)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Network.Socket qualified as Socket
+import Network.Socket.ByteString (recv)
 import Network.Socket.ByteString qualified as Socket
+import Network.Socket.ByteString.Lazy (sendAll)
 import Network.WebSockets qualified as WS
+import Network.WebSockets.Stream qualified as WS (makeSocketStream, write)
 import Nostr.Event
 import Nostr.Login (readRelayUrl)
 import Nostr.Message (RelayMessage (..))
@@ -31,6 +39,8 @@ import Relay.Config
 import Relay.Hub
 import Relay.Server
 import Relay.Store (emptyStore, save)
+import Relay.Stream
+import Relay.Visitors (maxConnections)
 import System.IO (hGetLine)
 import System.Mem (performMajorGC)
 import System.Process (CreateProcess (..), StdStream (..), proc, withCreateProcess)
@@ -46,6 +56,9 @@ serverTests =
     , group "The login" [showsEnvelopesToOwner, checksLogin, acceptsOwnUrls, allowsMoreAfterLogin, limitsLogins]
     , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
+    , group "Dead and slow connections" [endsWithoutRequest, endsDeadClient, endsStalledClient, keepsSlowClient, limitsAnswerTime]
+    , group "Limits for each source" [limitsConnections, limitsReconnects, letsManyWait]
+    , group "Limits that the library does not have" [limitsRequestSize, limitsParts, countsParts]
     , group "Two problems at once" [servesWithoutTerminal]
     , group "The info page" [showsInfo, tellsMessageLimit]
     ]
@@ -285,7 +298,7 @@ allowsMoreAfterLogin = withRelay $ \port -> clientWithChallenge port $ \c challe
 limitsLogins :: IO [Test]
 limitsLogins = do
   relay <- relayInMemory
-  c <- connect relay
+  c <- newTVarIO [] >>= connect relay
   greeting <- nextMessages c
   challenge <- case greeting of
     [Challenge text] -> pure text
@@ -364,14 +377,14 @@ limitsOthers = withRelay $ \port -> client port $ \c -> do
   tooFast <- answerTo c (reply 31)
   owners <- answerTo c note
   false <- answerTo c note {content = "Alice did not sign this"}
-  other <- client port $ \c2 -> answerTo c2 (reply 31)
-  big <- client port $ \c2 -> answerTo c2 (event bob 1 1 [to alice] (T.replicate 65536 "a"))
+  other <- clientFrom "192.0.2.1" port $ \c2 -> answerTo c2 (reply 31)
+  big <- clientFrom "192.0.2.1" port $ \c2 -> answerTo c2 (event bob 1 1 [to alice] (T.replicate 65536 "a"))
   pure
     [ equal "30 replies in a minute are fine" (map ((!! 2) . start) answers) (replicate 30 "true")
     , equal "one more is refused" (start tooFast) ["OK", idText (reply 31), "false", "rate-limited"]
     , equal "the owner can still write on this connection" owners (ok note True "")
     , equal "nobody else can do that with the owner's key" (drop 2 (start false)) ["false", "rate-limited"]
-    , equal "another connection has its own limit" other (ok (reply 31) True "")
+    , equal "another source has its own limit" other (ok (reply 31) True "")
     , equal "a reply of more than 64 KiB is refused, and the connection stays" (drop 2 (start big)) ["false", "invalid"]
     ]
 
@@ -417,7 +430,7 @@ marksSlowClient = do
   let publishAndRead e = do
         receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON e]))
         mapM_ nextMessages [writer, good]
-      isMarkedWithin time c = isJust <$> timeout time (waitUntilTooSlow c)
+      isMarkedWithin time c = isJust <$> timeout time (waitUntilTooSlow 60 c)
   -- One place in the queue holds EOSE, so 999 events fit.
   mapM_ publishAndRead (take 999 (notes 1000))
   tooEarly <- isMarkedWithin 50000 slow
@@ -438,16 +451,13 @@ endsSlowConnection = withRelay $ \port -> client port $ \slow -> do
   _ <- hear slow
   let big = event alice 20001 1000 [] (T.replicate 20000 "a")
   accepted <- client port $ \writer -> replicateM count (publish writer big >> hear writer)
-  heard <- timeout 10000000 (countUntilClosed slow (0 :: Int))
+  heard <- timeout 10000000 (countUntilEnd slow)
   pure
     [ equal "a slow client does not disturb the writer" (length (filter (== ok big True "") accepted)) count
     , check "the relay ends the slow connection" (maybe False (< count) heard)
     ]
   where
     count = 2500
-    countUntilClosed c n = do
-      message <- unlessEnded (WS.receiveData c :: IO Lazy.ByteString)
-      maybe (pure n) (const (countUntilClosed c (n + 1))) message
 
 -- | This socket does not listen, so the relay cannot accept a connection. And it cannot print this problem.
 servesWithoutTerminal :: IO [Test]
@@ -563,6 +573,197 @@ publishesInTurn = withRelay $ \port -> client port $ \reader -> do
     lastText message = case fromJSON message of
       Success parts | String text <- last parts -> Just text
       _ -> Nothing
+
+-- | The first client sends nothing, and the second one sends one byte after the other.
+endsWithoutRequest :: IO [Test]
+endsWithoutRequest = withTimes normalTimes {request = 0.3} relayInMemory $ \port -> do
+  silent <- bracket (tcp port) Socket.close (endsWithin 5)
+  dripping <- bracket (tcp port) Socket.close $ \socket ->
+    withAsync (unlessEnded (forever (sendAll socket "G" >> threadDelay 50000))) (const (endsWithin 5 socket))
+  stays <- client port $ \c -> threadDelay 600000 >> nextIsMarker c
+  pure
+    [ check "the relay ends a connection without a request" silent
+    , check "also if the request comes too slowly" dripping
+    , check "a client with a complete request stays" stays
+    ]
+
+-- | Both clients are quiet. The library answers a ping only while the program reads, so the second one is like dead.
+endsDeadClient :: IO [Test]
+endsDeadClient = withTimes normalTimes {ping = 0.1, silence = 0.8} relayInMemory $ \port -> do
+  quiet <- client port $ \c -> do
+    nothing <- timeout 2500000 (WS.receiveData c :: IO Lazy.ByteString)
+    (isNothing nothing &&) <$> nextIsMarker c
+  dead <- client port $ \c -> do
+    threadDelay 2500000
+    -- The pings are still there. The answers to them, and then the end, come only now.
+    timeout 5000000 (unlessEnded (WS.receiveData c :: IO Lazy.ByteString))
+  pure
+    [ check "a quiet client that answers the pings stays" quiet
+    , equal "the relay ends the connection of a client that does not answer them" dead (Just Nothing)
+    ]
+
+-- | This client asks only for old events, and reads nothing. All answers together have 120 MB.
+endsStalledClient :: IO [Test]
+endsStalledClient = withTimes normalTimes {sending = 0.5} (relayWith (notes 5000)) $ \port -> client port $ \slow -> do
+  replicateM_ 100 (request slow "a" [["until" .= int (500 * n)] | n <- [1 .. 10]])
+  threadDelay 2000000
+  heard <- timeout 20000000 (countUntilEnd slow)
+  pure [check "the relay ends the connection of a client that does not read old events" (maybe False (< 500000) heard)]
+
+-- | A slow client answers a ping late, because it first reads all messages before it. Here, no ping comes at all.
+-- So nothing comes from the client, and only the live events show that it is still there.
+keepsSlowClient :: IO [Test]
+keepsSlowClient = do
+  relay <- relayInMemory
+  writer <- join relay
+  servingWith normalTimes {silence = 1} relay $ \port -> client port $ \c -> do
+    request c "a" [[]]
+    _ <- hear c
+    heard <- unlessEnded $ forM [1 .. 25] $ \n -> do
+      threadDelay 100000
+      receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON (event alice 1 n [] "")]))
+      take 1 . start <$> hear c
+    ended <- unlessEnded (hear c)
+    pure
+      [ equal "a client that takes messages stays, also when it sends nothing" heard (Just (replicate 25 ["EVENT"]))
+      , equal "after the last message, the relay ends the connection" ended Nothing
+      ]
+
+-- | Without a network. Each client reads a piece now and then, but only the first one is fast enough.
+limitsAnswerTime :: IO [Test]
+limitsAnswerTime = do
+  relay <- relayWith (notes 100)
+  [fast, slow, idle] <- replicateM 3 (join relay)
+  -- Each answer has 11 pieces.
+  let isMarked c pause =
+        withAsync (replicateM_ 33 (threadDelay pause >> nextMessages c)) $ \_ ->
+          withAsync (replicateM_ 3 (receive relay c (requestWith "{}" "a"))) $ \_ ->
+            isJust <$> timeout 3000000 (waitUntilTooSlow 1 c)
+  [fastIsMarked, slowIsMarked] <- forConcurrently [(fast, 35000), (slow, 150000)] (uncurry isMarked)
+  idleIsMarked <- isJust <$> timeout 1500000 (waitUntilTooSlow 1 idle)
+  pure
+    [ check "a client can need more time for all answers than for one" (not fastIsMarked)
+    , check "a client that needs too much time for one answer is marked" slowIsMarked
+    , check "a client without a request is not marked" (not idleIsMarked)
+    ]
+
+limitsConnections :: IO [Test]
+limitsConnections = withRelay $ \port -> do
+  let isAccepted source = isJust <$> unlessEnded (clientFrom source port nextIsMarker)
+      -- Keeps this many connections open.
+      holding count source use
+        | count == (0 :: Int) = use
+        | otherwise = clientFrom source port $ \_ -> holding (count - 1) source use
+      -- The relay needs a moment to see that a connection is gone.
+      isAcceptedSoon tries source = do
+        accepted <- isAccepted source
+        if accepted || tries == (0 :: Int) then pure accepted else threadDelay 100000 >> isAcceptedSoon (tries - 1) source
+  (ipv4, info) <- holding maxConnections "192.0.2.1" $ do
+    ipv4 <- mapM isAccepted ["192.0.2.1", "198.51.100.7, 192.0.2.1", "192.0.2.1, 198.51.100.7", "192.0.2.2", "2001:db8::1"]
+    (headers, _) <- httpGet port ["Accept: application/nostr+json", "X-Forwarded-For: 192.0.2.1"]
+    pure (ipv4, take 1 headers)
+  ipv6 <- holding maxConnections "2001:db8::1" $ mapM isAccepted ["2001:db8::2", "2001:db8:0:1::1"]
+  local <- client port $ \_ -> holding (maxConnections - 1) "unknown" $ mapM isAccepted ["not an address", "192.0.2.3"]
+  later <- replicateM (2 * maxConnections) (isAcceptedSoon 50 "192.0.2.1")
+  pure
+    [ equal "21 connections are too many, and only the last address in the header counts" ipv4 [False, False, True, True, True]
+    , equal "but the info page still comes" info ["HTTP/1.1 200 OK"]
+    , equal "all addresses in one IPv6 network count together" ipv6 [False, True]
+    , equal "without a real address in the header, all clients count together" local [False, True]
+    , check "a connection that is gone does not count" (and later)
+    ]
+
+-- | Each event comes with a new connection.
+limitsReconnects :: IO [Test]
+limitsReconnects = withRelay $ \port -> do
+  let reply n = event bob 1 n [to alice] "reply"
+      sendFrom source n = clientFrom source port $ \c -> publish c (reply n) >> (!! 2) . start <$> hear c
+  answers <- mapM (sendFrom "192.0.2.1") [1 .. 30]
+  tooFast <- sendFrom "192.0.2.1" 31
+  other <- sendFrom "192.0.2.2" 31
+  owner <- clientWithHeaders [("X-Forwarded-For", "192.0.2.1")] port $ \c challenge -> do
+    _ <- logIn c challenge alice
+    publish c (reply 32) >> (!! 2) . start <$> hear c
+  pure
+    [ equal "30 replies in 30 connections are fine" answers (replicate 30 "true")
+    , equal "one more is refused, so a new connection does not help" tooFast "false"
+    , equal "another source can still send it" other "true"
+    , equal "the limit does not count for the owner after the login, also from the same source" owner "true"
+    ]
+
+-- | The relay does not accept any of these connections. The system has a limit too, for example 128 on macOS.
+letsManyWait :: IO [Test]
+letsManyWait = bracket (listenOn 0) Socket.close $ \listening -> do
+  port <- Socket.socketPort listening
+  connected <- forConcurrently [1 .. 50 :: Int] $ \_ ->
+    unlessEnded (timeout 5000000 (bracket (tcp (fromIntegral port)) Socket.close (const (threadDelay 1000000))))
+  pure [equal "50 new connections can wait at the same time" (length (filter (== Just (Just ())) connected)) 50]
+
+limitsRequestSize :: IO [Test]
+limitsRequestSize = withRelay $ \port -> do
+  let withCookie size = clientWithHeaders [("Cookie", B8.replicate size 'a')] port (\c _ -> nextIsMarker c)
+  fits <- withCookie (maxRequest - 500)
+  tooBig <- unlessEnded (withCookie maxRequest)
+  endless <- bracket (tcp port) Socket.close $ \socket -> do
+    _ <- unlessEnded (sendAll socket "GET / HTTP/1.1\r\n" >> replicateM_ 100 (sendAll socket ("a: " <> Lazy.replicate 1000 98 <> "\r\n")))
+    endsWithin 5 socket
+  pure
+    [ check "a request of almost 16 KiB is fine" fits
+    , equal "a bigger one ends the connection" tooBig Nothing
+    , check "also when it has no end" endless
+    ]
+
+-- | The parts of a message are empty, except the last one.
+limitsParts :: IO [Test]
+limitsParts = withRelay $ \port -> bracket (tcp port) Socket.close $ \socket -> do
+  stream <- WS.makeSocketStream socket
+  WS.runClientWithStream stream "127.0.0.1" "/" WS.defaultConnectionOptions [] $ \c -> do
+    _ <- hear c -- the challenge
+    let inParts count = do
+          WS.write stream (frame 0x01 "" <> mconcat (replicate 500 (frame 0x00 "")))
+          WS.write stream (frame 0x89 "a ping")
+          WS.write stream (mconcat (replicate (count - 502) (frame 0x00 "")) <> frame 0x80 "[\"REQ\",\"a\",{}]")
+          hear c
+    fits <- replicateM 2 (inParts (maxParts + 1))
+    tooMany <- unlessEnded (inParts (maxParts + 2))
+    pure
+      [ equal "two messages with 1001 parts are fine, also with a ping in the middle" fits [eose "a", eose "a"]
+      , equal "one more part ends the connection" tooMany Nothing
+      ]
+  where
+    -- A client must mask its text, and a mask of zeros changes nothing.
+    frame first text = Lazy.pack [first, 0x80 + fromIntegral (Lazy.length text), 0, 0, 0, 0] <> text
+
+-- | Without a network. The text of these messages looks like the start of many parts.
+countsParts :: IO [Test]
+countsParts = do
+  results <- sequence [(,) name <$> mapM (passes . (`cut` bytes)) [1, 3, 1000, 8192] | (name, bytes, _) <- streams]
+  pure
+    [ equal "it does not matter how the bytes of a client are cut" results [(name, replicate 4 expected) | (name, _, expected) <- streams]
+    ]
+  where
+    streams :: [(String, B.ByteString, Bool)]
+    streams =
+      [ ("whole messages of every size", B.concat [frame True size | size <- [0, 1, 125, 126, 1000, 65535, 65536, 200000]], True)
+      , ("many whole messages", B.concat (replicate 3000 (frame True 2)), True)
+      , ("1000 parts", B.concat (replicate 1000 (frame False 200)), True)
+      , ("1000 parts and the last one, two times", B.concat (concat (replicate 2 (replicate 1000 (frame False 130) ++ [frame True 5]))), True)
+      , ("1001 parts", B.concat (replicate 1001 (frame False 200)), False)
+      , ("a size below zero", B.pack [0x81, 0xff, 0xff] <> B.replicate 11 0 <> B.concat (replicate 1001 (frame False 0)), False)
+      ]
+    frame isLast size = B.pack ((if isLast then 0x81 else 0x01) : sizeBytes size) <> B.replicate (4 + size) 0x01
+    sizeBytes size
+      | size < 126 = [0x80 + fromIntegral size]
+      | size < 65536 = 0xfe : bytesOf 2 size
+      | otherwise = 0xff : bytesOf 8 size
+    bytesOf count size = [fromIntegral (size `div` 256 ^ n) | n <- [count - 1, count - 2 .. 0 :: Int]]
+    cut size bytes
+      | B.null bytes = []
+      | otherwise = let (first, rest) = B.splitAt size bytes in first : cut size rest
+    passes pieces = do
+      left <- newIORef pieces
+      receiveNext <- limitParts (atomicModifyIORef' left (maybe ([], "") swap . uncons))
+      isJust <$> unlessEnded (replicateM_ (length pieces) receiveNext)
 
 -- | This client sends 1000 requests and reads nothing. Each answer has all 5000 events, so 1000 answers need 240 MB.
 holdsFewAnswers :: IO [Test]
@@ -736,26 +937,35 @@ ownUrl = "ws://relay.test"
 withRelay :: (Int -> IO a) -> IO a
 withRelay use = relayInMemory >>= (`serving` use)
 
+withTimes :: Times -> IO Relay -> (Int -> IO a) -> IO a
+withTimes times makeRelay use = makeRelay >>= \relay -> servingWith times relay use
+
 serving :: Relay -> (Int -> IO a) -> IO a
-serving relay use =
-  bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close $ \listening -> do
+serving = servingWith normalTimes
+
+servingWith :: Times -> Relay -> (Int -> IO a) -> IO a
+servingWith times relay use =
+  bracket (listenOn 0) Socket.close $ \listening -> do
     port <- Socket.socketPort listening
-    withAsync (serve relay listening) $ \_ -> use (fromIntegral port)
+    withAsync (serveWith times relay listening) $ \_ -> use (fromIntegral port)
 
 client :: Int -> (WS.Connection -> IO a) -> IO a
 client port use = clientWithChallenge port (\c _ -> use c)
 
 -- | The first message of the relay is always the challenge for the login.
 clientWithChallenge :: Int -> (WS.Connection -> Text -> IO a) -> IO a
-clientWithChallenge port use = WS.runClient "127.0.0.1" port "/" $ \c -> do
+clientWithChallenge = clientWithHeaders []
+
+clientWithHeaders :: WS.Headers -> Int -> (WS.Connection -> Text -> IO a) -> IO a
+clientWithHeaders headers port use = WS.runClientWith "127.0.0.1" port "/" WS.defaultConnectionOptions headers $ \c -> do
   message <- hear c
   case fromJSON message of
     Success ["AUTH", challenge] -> use c challenge
     _ -> fail ("the first message is not a challenge: " ++ show message)
 
--- | The same without a network.
+-- | The same without a network. Each of these clients has its own source.
 join :: Relay -> IO Client
-join relay = connect relay >>= \c -> c <$ nextMessages c
+join relay = newTVarIO [] >>= connect relay >>= \c -> c <$ nextMessages c
 
 -- | The event that proves the key of this person.
 loginFor :: Person -> Text -> IO Event
@@ -773,6 +983,22 @@ logIn c challenge person = do
   login <- loginFor person challenge
   say c ["AUTH", toJSON login]
   hear c
+
+-- | A client that comes through a proxy. The first argument is the header with its address.
+clientFrom :: B.ByteString -> Int -> (WS.Connection -> IO a) -> IO a
+clientFrom source port use = clientWithHeaders [("X-Forwarded-For", source)] port (\c _ -> use c)
+
+-- | How many messages come before the relay ends the connection.
+countUntilEnd :: WS.Connection -> IO Int
+countUntilEnd c = go 0
+  where
+    go n = unlessEnded (WS.receiveData c :: IO Lazy.ByteString) >>= maybe (pure n) (const (go $! n + 1))
+
+-- | Does the relay end this connection in so many seconds?
+endsWithin :: Int -> Socket.Socket -> IO Bool
+endsWithin seconds socket = isJust <$> timeout (seconds * 1000000) (unlessEnded readAll)
+  where
+    readAll = recv socket 4096 >>= \bytes -> unless (B.null bytes) readAll
 
 tcp :: Int -> IO Socket.Socket
 tcp port = do
@@ -810,11 +1036,13 @@ hear c = do
 
 -- | 'Nothing' if the relay has ended the connection. A client that reads gets a 'WS.ConnectionException'.
 -- A client that is still writing gets an 'IOException', for example "Broken pipe".
+-- A client that the relay does not accept gets a 'WS.HandshakeException'.
 unlessEnded :: IO a -> IO (Maybe a)
 unlessEnded action =
   (Just <$> action)
     `catches` [ Handler (\(_ :: WS.ConnectionException) -> pure Nothing)
               , Handler (\(_ :: IOException) -> pure Nothing)
+              , Handler (\(_ :: WS.HandshakeException) -> pure Nothing)
               ]
 
 -- | Asks for nothing and looks at the next message. If it is the answer to this request,

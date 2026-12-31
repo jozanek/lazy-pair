@@ -4,6 +4,7 @@ module FilesTests (filesTests) where
 import Check
 import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import Control.Concurrent.Async (cancel, mapConcurrently, withAsync)
+import Control.Concurrent.STM (newTVarIO)
 import Control.Exception (IOException, bracket, bracket_, try, uninterruptibleMask_)
 import Control.Monad (forM, forM_, replicateM, when)
 import Data.Aeson
@@ -59,6 +60,7 @@ filesTests = do
       , hidesFiles
       , cleansFullInbox
       , keepsDeletedAway
+      , forgetsFirstDeleted
       , survivesFailedCleanup
       , deletesOldNewFiles
       , tellsFirstDrop
@@ -407,6 +409,22 @@ keepsDeletedAway folder = do
   where
     blocked = Answer bobsMistake.eventId False "blocked: this event was deleted"
 
+-- | The relay remembers only two deleted IDs here. After each start, Bob deletes one more reply, and then the start
+-- of the next session writes the file.
+forgetsFirstDeleted :: FilePath -> IO [Test]
+forgetsFirstDeleted folder = do
+  files <- forM (take 4 smallReplies) $ \target -> do
+    _ <- sessionWith two folder $ \relay _ -> mapM_ (publish relay) [target, event bob 5 1 [deletes target] ""]
+    _ <- sessionWith two folder $ \_ _ -> pure ()
+    length . B8.lines <$> B.readFile (deletedFile folder)
+  (answers, _) <- sessionWith two folder $ \relay _ -> concat <$> mapM (publish relay) (take 4 smallReplies)
+  pure
+    [ equal "the file with the deleted IDs never has more lines than its limit" files [1, 2, 2, 2]
+    , equal "the relay forgets the first deletions first, also after restarts" [accepted | Answer _ accepted _ <- answers] [True, True, False, False]
+    ]
+  where
+    two = small {maxDeleted = 2}
+
 -- | With a full disk, a try to clean the file can take long, and the owner's notes wait for it.
 -- So the relay must not try again for each new event.
 survivesFailedCleanup :: FilePath -> IO [Test]
@@ -586,9 +604,9 @@ ask relay client message = receive relay client (Lazy.toStrict (encode message))
 hear :: Client -> IO [RelayMessage]
 hear client = fromMaybe [Notice "no message came"] <$> timeout 5000000 (nextMessages client)
 
--- | A new client that has already read the challenge for the login.
+-- | A new client that has already read the challenge for the login. Each one has its own source.
 join :: Relay -> IO Client
-join relay = connect relay >>= \client -> client <$ nextMessages client
+join relay = newTVarIO [] >>= connect relay >>= \client -> client <$ nextMessages client
 
 publish :: Relay -> Event -> IO [RelayMessage]
 publish relay e = join relay >>= \client -> ask relay client (toJSON [String "EVENT", toJSON e])

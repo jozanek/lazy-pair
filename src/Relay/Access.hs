@@ -103,7 +103,7 @@ maxFuture = 15 * 60
 maxFromOthers :: Int
 maxFromOthers = 64 * 1024
 
--- | Does this event count for the limit of its connection? The owner can write as fast as they want.
+-- | Does this event count for the limit of its source? The owner can write as fast as they want.
 -- After the login, they can also bring many events from others, for example from another relay.
 -- Everybody can write the owner's key into an event, so without a login only a correct signature helps.
 isLimited :: Config -> Set PubKey -> Event -> Bool

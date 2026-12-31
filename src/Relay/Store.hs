@@ -45,6 +45,7 @@ data Store = Store
   , deletedIds :: !(Set EventId) -- the owner asked for the deletion
   , deletedAddresses :: !(Map Address Int64) -- the owner deleted them up to this time
   , deletedByAuthors :: !(Set EventId) -- events from others that were here, until their authors deleted them
+  , deletedInOrder :: !(Seq EventId) -- the same IDs, first deletion first
   }
 
 -- | The order of NIP-01: newest first, and for the same time the lowest ID first.
@@ -54,7 +55,7 @@ position :: Event -> Position
 position event = (Down event.createdAt, event.eventId)
 
 emptyStore :: Config -> Store
-emptyStore config = Store config Map.empty Map.empty Map.empty Seq.empty 0 Set.empty Map.empty Set.empty
+emptyStore config = Store config Map.empty Map.empty Map.empty Seq.empty 0 Set.empty Map.empty Set.empty Seq.empty
 
 -- | The number of events.
 size :: Store -> Int
@@ -182,13 +183,27 @@ inboxEvents store = mapMaybe (`find` store) (toList store.arrivals)
 arrivalCount :: Store -> Int
 arrivalCount store = Seq.length store.arrivals
 
--- | The events from others that their authors deleted. The store knows them forever:
--- the request can be gone one day, and then somebody can send the event again.
+-- | The events from others that their authors deleted, first deletion first. The store also knows them when the request
+-- is gone. If not, somebody could send such an event again. Only the newest ones have room, see 'maxDeleted'.
 deletedByAuthors :: Store -> [EventId]
-deletedByAuthors store = Set.toList store.deletedByAuthors
+deletedByAuthors store = toList store.deletedInOrder
 
 rememberDeleted :: [EventId] -> Store -> Store
-rememberDeleted ids store = store {deletedByAuthors = Set.union (Set.fromList ids) store.deletedByAuthors}
+rememberDeleted ids store = foldl' remember store ids
+  where
+    remember known eventId
+      | Set.member eventId known.deletedByAuthors = known
+      | otherwise =
+          forgetFirst
+            known
+              { deletedByAuthors = Set.insert eventId known.deletedByAuthors
+              , deletedInOrder = known.deletedInOrder |> eventId
+              }
+    forgetFirst known = case viewl known.deletedInOrder of
+      first :< later
+        | Seq.length known.deletedInOrder > known.config.maxDeleted ->
+            known {deletedByAuthors = Set.delete first known.deletedByAuthors, deletedInOrder = later}
+      _ -> known
 
 -- | Remembers what the request deletes, and removes the events that are here.
 applyDeletion :: Event -> Store -> Store

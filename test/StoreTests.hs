@@ -190,6 +190,7 @@ limitTests =
     , equal "also not when the request itself needs the room" (obstacle (letter 1) (store 1 [letter 1, bobDeletes [1]])) (Just Deleted)
     , equal "an event that went for room can come back" (obstacle (letter 1) (store 3 (map letter [1 .. 5]))) Nothing
     , equal "the store does not remember an unknown ID from others" (obstacle (letter 2) (store 3 [letter 1, bobDeletes [1, 2]])) Nothing
+    , equal "it remembers only the newest deletions of others" (map ((`obstacle` twoDeletions) . letter) [1 .. 3]) [Nothing, Just Deleted, Just Deleted]
     , equal "it remembers an unknown ID from the owner" (obstacle (letter 2) (store 3 [ownerDeletes [2]])) (Just Deleted)
     , equal "many short tags count more than their size, because they need more memory" (contentsOf (big [manyTags "1", manyTags "2"])) ["2"]
     , equal "a long text of the same size counts only with its size" (contentsOf (big [longText 1, longText 2])) (map (.content) [longText 2, longText 1])
@@ -212,6 +213,9 @@ limitTests =
     ownerDeletes targets = event alice 5 9400 (map (deletes . letter) targets) "request"
     -- With "pad" and this kind, one request for one event has the size of a letter.
     bobDeletes targets = event bob 5 1000 (map (deletes . letter) targets) "pad1"
+    twoDeletions =
+      foldl (flip save) (emptyStore (newConfig (key alice)) {maxDeleted = 2}) $
+        concat [[letter n, bobDeletes [n]] | n <- [1 .. 3]]
     -- Both have about 6.5 KB as JSON. With 1000 strings, the first one counts as 64 KB.
     manyTags = event bob 1059 1000 (to alice : replicate 1000 ["a"])
     longText n = event bob 1059 (2000 + n) [to alice] (T.pack (show n) <> T.replicate 6000 "a")

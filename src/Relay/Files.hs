@@ -68,7 +68,7 @@ withFilesAndClock clock say folder config use = bracket (lockFolder folder) hClo
   -- To empty them later is not enough: a full APFS disk can refuse that.
   mapM_ (ignoreErrors . removeFile . newPath) [minePath, inboxPath, deletedPath folder]
   mineEvents <- reverse <$> load say minePath addMine []
-  deleted <- load say (deletedPath folder) (\ids eventId -> pure (eventId : ids)) []
+  deleted <- reverse <$> load say (deletedPath folder) (\ids eventId -> pure (eventId : ids)) []
   let withMine = foldl' (flip save) (rememberDeleted deleted (emptyStore config)) mineEvents
   -- The file can have more events than the store keeps, and all of them together could need too much memory.
   -- So each event goes to the store before the relay reads the next one.

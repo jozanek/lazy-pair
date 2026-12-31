@@ -57,9 +57,10 @@ data Client = Client
   , challenge :: !Text -- the client signs this text to log in
   , logins :: !(TVar (Set PubKey)) -- the keys that this client has proved
   , subscriptions :: !(TVar (Map SubId Subscription))
-  , sent :: !(TVar [Double]) -- when its last events came, for 'countEvent'
+  , sent :: !(TVar [Double]) -- when the last events from its source came, for 'countEvent'
   , outgoing :: !(TBQueue Outgoing) -- everything that the relay sends to this client
   , waitingAnswers :: !(TVar Int) -- the number of 'Stored' in the queue
+  , finishedAnswers :: !(TVar Int) -- the number of 'Stored' that left the queue
   , tooSlow :: !(TVar Bool)
   }
 
@@ -131,18 +132,21 @@ newRelayWith clock say config keep initial = do
   lastLines <- newMVar []
   pure Relay {config, keep, store, clients, writing, clock, say, lastLines}
 
--- | The first message to each client is the challenge. The relay does not wait for a request that needs a login:
+-- | @connect relay sent@ adds a client. All connections from one source have the same @sent@, see "Relay.Visitors".
+--
+-- The first message to each client is the challenge. The relay does not wait for a request that needs a login:
 -- a request for everything gets no refusal, only an answer without the direct messages.
-connect :: Relay -> IO Client
-connect relay = do
+connect :: Relay -> TVar [Double] -> IO Client
+connect relay sent = do
   name <- newUnique
   challenge <- newChallenge
   client <-
     Client name challenge
       <$> newTVarIO Set.empty
       <*> newTVarIO Map.empty
-      <*> newTVarIO []
+      <*> pure sent
       <*> newTBQueueIO 1000
+      <*> newTVarIO 0
       <*> newTVarIO 0
       <*> newTVarIO False
   atomically $ do
@@ -162,16 +166,29 @@ nextMessages client = atomically $ do
   case next of
     Other messages -> takePiece Other messages (pure ())
     -- The answer counts until here. When its subscription ends, it still waits.
-    Stored messages -> takePiece Stored messages (modifyTVar' client.waitingAnswers (subtract 1))
+    Stored messages -> takePiece Stored messages $ do
+      modifyTVar' client.waitingAnswers (subtract 1)
+      modifyTVar' client.finishedAnswers (+ 1)
   where
     takePiece kind messages afterLast = do
       let (piece, rest) = splitAt maxPiece messages
       if null rest then afterLast else unGetTBQueue client.outgoing (kind rest)
       pure piece
 
--- | Returns when the client did not read its messages for so long that its queue is full.
-waitUntilTooSlow :: Client -> IO ()
-waitUntilTooSlow client = atomically (readTVar client.tooSlow >>= check)
+-- | Returns when the client did not read its messages for so long that its queue is full. Also returns when an answer
+-- waits for more than this many seconds. An answer keeps its events in memory, also after the store dropped them.
+-- So a client that reads very slowly could keep many old events.
+waitUntilTooSlow :: Double -> Client -> IO ()
+waitUntilTooSlow seconds client = do
+  start <- atomically ((Nothing <$ isFull) `orElse` (Just <$> anAnswerWaits))
+  for_ start $ \before -> do
+    timer <- registerDelay (round (seconds * 1000000))
+    inTime <- atomically $ (False <$ isFull) `orElse` (True <$ oneMoreThan before) `orElse` (False <$ (readTVar timer >>= check))
+    if inTime then waitUntilTooSlow seconds client else pure ()
+  where
+    isFull = readTVar client.tooSlow >>= check
+    anAnswerWaits = (readTVar client.waitingAnswers >>= check . (> 0)) >> readTVar client.finishedAnswers
+    oneMoreThan before = readTVar client.finishedAnswers >>= check . (/= before)
 
 -- | Handles one message from a client.
 receive :: Relay -> Client -> ByteString -> IO ()
