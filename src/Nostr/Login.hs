@@ -13,7 +13,7 @@ module Nostr.Login
 import Control.Monad (guard, unless, when)
 import Data.ByteString.Internal (create)
 import Data.ByteString.Short (toShort)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isAscii)
 import Data.Int (Int64)
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
@@ -57,23 +57,28 @@ checkLogin urls challenge now event = do
       [url] -> mapMaybe readRelayUrl [url]
       _ -> []
 
--- | The host, the port and the path. Two texts for the same place give the same value,
+-- | The scheme, the host, the port and the path. Two texts for the same place give the same value,
 -- for example @wss://relay.example.com@ and @WSS://Relay.Example.com:443/@.
-data RelayUrl = RelayUrl !Text !Int !Text deriving (Eq, Show)
+--
+-- The scheme is important, also when the port is the same: with @ws@, everybody in the network of the client
+-- can answer in the name of this host.
+data RelayUrl = RelayUrl !Text !Text !Int !Text deriving (Eq, Show)
 
 readRelayUrl :: Text -> Maybe RelayUrl
 readRelayUrl text = do
-  let (scheme, rest) = T.breakOn "://" text
+  let (start, rest) = T.breakOn "://" text
+      scheme = T.toLower start
       (place, path) = T.break (== '/') (T.drop 3 rest)
-  normalPort <- lookup (T.toLower scheme) [("wss", 443), ("ws", 80)]
+  normalPort <- lookup scheme [("wss", 443), ("ws", 80)]
   (host, port) <- case T.breakOnEnd ":" place of
     -- The colons in an IPv6 address such as [::1] do not start a port.
     (before, digits) | not (T.null before || "]" `T.isSuffixOf` place) -> (T.dropEnd 1 before,) <$> readPort digits
     _ -> Just (place, normalPort)
   guard (not (T.null host) && T.all isHostChar host)
-  pure (RelayUrl (T.toLower host) port (T.dropWhileEnd (== '/') path))
+  pure (RelayUrl scheme (T.toLower host) port (T.dropWhileEnd (== '/') path))
   where
-    isHostChar c = isAlphaNum c || c `elem` ("-._[]:" :: String)
+    -- Many clients write a host such as bücher.example as xn--bcher-kva.example, so only this form is right.
+    isHostChar c = isAscii c && isAlphaNum c || c `elem` ("-._[]:" :: String)
     readPort digits = case decimal digits of
       Right (port, "") | T.length digits <= 5, port > 0, port < 65536 -> Just port
       _ -> Nothing

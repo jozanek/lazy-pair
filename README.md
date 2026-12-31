@@ -34,6 +34,7 @@ Use a folder outside of this repository. The files have messages from other peop
 Everyone can read everything, except the direct messages (kind 1059). To read them, your app must log in with your key (NIP-42). The relay sends a random text to each new connection, and the app signs it. The login counts until the connection ends.
 
 - **`--url URL`:** the app also signs the URL of the relay, and the relay accepts only its own. Without this check, another relay could use your login here. Without `--url`, only `ws://localhost:PORT` and `ws://127.0.0.1:PORT` are right. If your apps use another URL, give that one, for example `--url wss://relay.example.com`. Then the local ones do not work any more for a login.
+- **Without a login**, a request that asks only for direct messages gets an error. A wider request, for example for everything, gets no error, only an answer without the direct messages.
 - **After the login**, new direct messages also come to subscriptions from before. For the stored ones, the app must ask again.
 - **Other people** can log in too, but they do not see the direct messages. They need it only to publish their own protected events.
 - **Protected events** have the tag `["-"]` (NIP-70). The relay takes them only from their author, after a login. It refuses a repost that contains one, also from you.

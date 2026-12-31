@@ -23,6 +23,7 @@ checkTests =
     , refused "no challenge" (login [relay])
     , refused "two challenges" (login [relay, challenge, ["challenge", "other"]])
     , refused "the URL of another relay" (login [["relay", "wss://evil.example.com"], challenge])
+    , refused "the same host without encryption" (login [["relay", "ws://relay.example.com:443"], challenge])
     , refused "no URL" (login [challenge])
     , refused "two URLs" (login [relay, ["relay", "wss://evil.example.com"], challenge])
     , equal "10 minutes early or late is fine" (map (decide . at) [now - 600, now + 600]) [Right (), Right ()]
@@ -55,6 +56,7 @@ urlTests =
     , same "wss://a.com/x" "WSS://A.com/x/"
     , same "ws://[::1]" "ws://[::1]:80"
     , different "wss://a.com" "ws://a.com"
+    , different "wss://a.com" "ws://a.com:443"
     , different "wss://a.com" "wss://b.com"
     , different "wss://a.com" "wss://a.com:8443"
     , different "wss://a.com" "wss://a.com/x"
@@ -77,6 +79,7 @@ urlTests =
         , "wss://a.com?evil.com"
         , "wss://a.com#evil.com"
         , "wss://a com"
+        , "wss://b\252cher.example"
         ]
   )
   where

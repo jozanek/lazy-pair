@@ -64,6 +64,7 @@ writeTests example =
     , refused "blocked" "a repost of another kind with a protected event" (repost 16 (jsonText protected))
     , refused "blocked" "also if the protected event is not complete" (repost 6 "{\"tags\":[[\"t\",\"a\"],[\"-\"]]}")
     , refused "blocked" "also if the owner reposts it" (event alice 6 now [] (jsonText protected))
+    , refused "invalid" "a repost with a wrong ID, before the relay reads the event in it" (repost 6 "") {content = jsonText protected}
     , equal "a repost with a normal event, without one, and with other text" (map (decide . repost 6) [jsonText note, "", "[1", "[[\"-\"]]"]) $
         replicate 4 (SaveTo Inbox)
     , equal "a note can have a protected event in its text" (decide (event bob 1 now [to alice] (jsonText protected))) (SaveTo Inbox)
@@ -127,6 +128,7 @@ readTests =
     , equal "no envelope for its sender" (search (Set.singleton (key bob)) [[]]) ["reply", "note"]
     , equal "the owner reads everything after the login" (search (Set.singleton (key alice)) [[]]) ["envelope", "reply", "note"]
     , equal "a request for only envelopes needs a login" (answer nobody [["kinds" .= [int 1059]]]) (Just "auth-required")
+    , equal "also together with short-lived envelopes" (answer nobody [["kinds" .= [int 1059, int 21059]]]) (Just "auth-required")
     , equal "another login is not enough" (answer (Set.singleton (key bob)) [["kinds" .= [int 1059]]]) (Just "restricted")
     , equal "the owner's login is enough" (answer (Set.singleton (key alice)) [["kinds" .= [int 1059]]]) Nothing
     , equal "a wider request needs no login" (answer nobody [["kinds" .= [int 1059, int 1]]]) Nothing
