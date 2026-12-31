@@ -5,14 +5,13 @@ import Data.List (isPrefixOf)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Network.Socket qualified as Socket
-import Network.WebSockets (makeListenSocket)
 import Nostr.Event (PubKey, readPubKey)
 import Nostr.Login (RelayUrl, readRelayUrl)
 import Nostr.Signature (selfTest)
 import Relay.Config (Config (..), newConfig)
 import Relay.Files (Problem (..), append, withFiles)
 import Relay.Hub (Relay, newRelay)
-import Relay.Server (serve)
+import Relay.Server (listenOn, serve)
 import Relay.Store (emptyStore, size)
 import System.Environment (getArgs)
 import System.Exit (die)
@@ -88,7 +87,7 @@ run config port folder = do
     start relay = bracket listen Socket.close $ \listening -> do
       putStrLn ("The relay listens on ws://127.0.0.1:" ++ show port ++ ". Stop it with Ctrl+C.")
       serve relay listening
-    listen = makeListenSocket "127.0.0.1" port `catch` explain
+    listen = listenOn port `catch` explain
     explain problem
       | isAlreadyInUseError problem = die ("Port " ++ show port ++ " is already in use. Give another one after the key.")
       | otherwise = throwIO problem
