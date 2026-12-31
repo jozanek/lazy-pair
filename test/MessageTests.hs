@@ -18,6 +18,12 @@ messageTests =
     , equal "REQ with two filters is read" (readMessage "[\"REQ\",\"a\",{},{\"limit\":3}]") $
         Right (Subscribe "a" [wants [], wants ["limit" .= (3 :: Int)]])
     , equal "CLOSE is read" (readMessage "[\"CLOSE\",\"a\"]") (Right (Unsubscribe "a"))
+    , equal "AUTH is read" (readMessage (array ["AUTH", toJSON note])) (Right (LogIn note))
+    , check "a login with an ID and an error gets its answer" $
+        case readMessage (array ["AUTH", object ["id" .= note.eventId]]) of
+          Left (Answer eventId False _) -> eventId == note.eventId
+          _ -> False
+    , notice "a login that is only a text" "[\"AUTH\",\"abc\"]"
     , equal "a subscription ID can have 64 characters" (readMessage (request (T.replicate 64 "é"))) $
         Right (Subscribe (T.replicate 64 "é") [wants []])
     , notice "a subscription ID with 65 characters" (request (T.replicate 65 "a"))
@@ -43,6 +49,7 @@ messageTests =
         "[\"OK\",\"" <> Lazy.fromStrict (T.encodeUtf8 (idText note)) <> "\",true,\"\"]"
     , equal "CLOSED is written" (writeMessage (Closed "a" "error: x")) "[\"CLOSED\",\"a\",\"error: x\"]"
     , equal "NOTICE is written" (writeMessage (Notice "x")) "[\"NOTICE\",\"x\"]"
+    , equal "AUTH is written" (writeMessage (Challenge "x")) "[\"AUTH\",\"x\"]"
     ]
   )
   where

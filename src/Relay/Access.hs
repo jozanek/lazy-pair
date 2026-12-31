@@ -10,6 +10,8 @@ module Relay.Access
   ) where
 
 import Control.Monad (when)
+import Data.Aeson (decodeStrictText, withObject, (.:))
+import Data.Aeson.Types (parseMaybe)
 import Data.Bifunctor (first)
 import Data.Either (isLeft)
 import Data.Int (Int64)
@@ -20,6 +22,7 @@ import Data.Text (Text)
 import Nostr.Event
 import Nostr.Filter
 import Nostr.Hex (toHex)
+import Nostr.Login (loginKind)
 import Relay.Config
 import Relay.Store
 
@@ -47,8 +50,13 @@ accept config logins now store event = either id id $ do
     Left (Refuse "invalid: this relay takes at most 1024 strings in the tags of an event from others")
   when (event.kind == loginKind) $
     Left (Refuse "invalid: send a login event with AUTH")
-  when (isProtected && Set.notMember event.author logins) $
-    Left (Refuse "auth-required: only its author may publish this event")
+  when (isProtected event.tags && Set.notMember event.author logins) $
+    Left . Refuse $
+      if Set.null logins
+        then "auth-required: only its author may publish this event"
+        else "restricted: only its author may publish this event"
+  when (event.kind `elem` [6, 16] && containsProtected event.content) $
+    Left (Refuse "blocked: this repost contains a protected event")
   when (event.createdAt > now + 15 * 60) $
     Left (Refuse "invalid: the time of this event is too far in the future")
   case obstacle event store of
@@ -58,9 +66,15 @@ accept config logins now store event = either id id $ do
     Nothing -> pure ()
   first Refuse (checkEvent event)
   pure (if kindClass event.kind == Ephemeral then ForwardOnly else SaveTo file)
-  where
-    -- NIP-70: nobody else may copy an event with the tag ["-"] to a relay.
-    isProtected = any ((== ["-"]) . take 1) event.tags
+
+-- | NIP-70: nobody else may copy an event with the tag @["-"]@ to a relay.
+isProtected :: [[Text]] -> Bool
+isProtected = any ((== ["-"]) . take 1)
+
+-- | A repost can have the other event as JSON in its text. This looks only at the tags,
+-- so it also finds a protected event with a mistake in another place.
+containsProtected :: Text -> Bool
+containsProtected text = maybe False isProtected (decodeStrictText text >>= parseMaybe (withObject "event" (.: "tags")))
 
 chooseFile :: Config -> Store -> Event -> Either Decision File
 chooseFile config store event
@@ -114,10 +128,6 @@ inboxKinds =
 -- | The envelope of a direct message (NIP-59).
 envelopeKind :: Int
 envelopeKind = 1059
-
--- | A client proves its key with this kind (NIP-42). No other client may ever see it.
-loginKind :: Int
-loginKind = 22242
 
 -- | Everyone may read everything, except the envelopes. Use this for stored and for live events.
 canRead :: Config -> Set PubKey -> Event -> Bool
