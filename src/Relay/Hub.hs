@@ -33,6 +33,7 @@ import Data.Unique (Unique, newUnique)
 import GHC.Clock (getMonotonicTime)
 import Nostr.Event
 import Nostr.Filter
+import Nostr.Login
 import Nostr.Message
 import Relay.Access
 import Relay.Config
@@ -53,7 +54,8 @@ data Relay = Relay
 
 data Client = Client
   { name :: !Unique
-  , logins :: !(TVar (Set PubKey)) -- always empty until the relay knows AUTH
+  , challenge :: !Text -- the client signs this text to log in
+  , logins :: !(TVar (Set PubKey)) -- the keys that this client has proved
   , subscriptions :: !(TVar (Map SubId Subscription))
   , sent :: !(TVar [Double]) -- when its last events came, for 'countEvent'
   , outgoing :: !(TBQueue Outgoing) -- everything that the relay sends to this client
@@ -75,6 +77,10 @@ data Outgoing
 maxSubscriptions, maxFilters :: Int
 maxSubscriptions = 200
 maxFilters = 100
+
+-- | A client can log in with this many keys. Without a limit, new keys could fill the memory.
+maxLogins :: Int
+maxLogins = 20
 
 -- | All filters of a client together need at most this much room. It is enough for 40,000 IDs and keys, for example
 -- eight subscriptions that each name 5,000 authors.
@@ -125,18 +131,23 @@ newRelayWith clock say config keep initial = do
   lastLines <- newMVar []
   pure Relay {config, keep, store, clients, writing, clock, say, lastLines}
 
+-- | The first message to each client is the challenge. The relay does not wait for a request that needs a login:
+-- a request for everything gets no refusal, only an answer without the direct messages.
 connect :: Relay -> IO Client
 connect relay = do
   name <- newUnique
+  challenge <- newChallenge
   client <-
-    Client name
+    Client name challenge
       <$> newTVarIO Set.empty
       <*> newTVarIO Map.empty
       <*> newTVarIO []
       <*> newTBQueueIO 1000
       <*> newTVarIO 0
       <*> newTVarIO False
-  atomically (modifyTVar' relay.clients (Map.insert name client))
+  atomically $ do
+    send client [Challenge challenge]
+    modifyTVar' relay.clients (Map.insert name client)
   pure client
 
 disconnect :: Relay -> Client -> IO ()
@@ -175,6 +186,9 @@ receive relay client bytes = case readMessage bytes of
     room <- evaluate (sum (map filterRoom filters))
     atomically (subscribe relay client subId Subscription {filters, room})
   Right (Unsubscribe subId) -> atomically (unsubscribe client subId)
+  Right (LogIn event) -> do
+    small <- logIn relay event client >>= evaluate . makeSmall
+    atomically (send client [small])
   Left answer -> do
     small <- evaluate (makeSmall answer)
     atomically $ do
@@ -200,6 +214,23 @@ makeSmall answer = Lazy.length (writeMessage small) `seq` small -- this computes
       Notice reason -> Notice (shorten reason)
       other -> other
     shorten = T.copy . T.take maxAnswerText -- without the copy, the long text stays in memory
+
+-- | Checks the login, and remembers its key until the connection ends. From then on, the subscriptions that the client
+-- has already bring new direct messages too. For the stored ones, the client must ask again.
+logIn :: Relay -> Event -> Client -> IO RelayMessage
+logIn relay event client = do
+  now <- floor <$> getPOSIXTime
+  checked <- evaluate (checkLogin relay.config.urls client.challenge now event)
+  atomically $ do
+    earlier <- readTVar client.logins
+    case checked of
+      Left reason -> pure (Answer event.eventId False reason)
+      Right ()
+        | Set.notMember event.author earlier && Set.size earlier >= maxLogins ->
+            pure (Answer event.eventId False "error: this connection has too many logins")
+        | otherwise -> do
+            writeTVar client.logins $! Set.insert event.author earlier
+            pure (Answer event.eventId True "")
 
 -- | Counts the event, if there is a limit for it. An event that is too fast does not count,
 -- so a client that tries again and again still gets its 30 events in a minute.

@@ -11,6 +11,8 @@ module Relay.Access
   ) where
 
 import Control.Monad (when)
+import Data.Aeson (decodeStrictText, withObject, (.:))
+import Data.Aeson.Types (parseMaybe)
 import Data.Bifunctor (first)
 import Data.Either (isLeft)
 import Data.Int (Int64)
@@ -21,6 +23,7 @@ import Data.Text (Text)
 import Nostr.Event
 import Nostr.Filter
 import Nostr.Hex (toHex)
+import Nostr.Login (loginKind)
 import Relay.Config
 import Relay.Store
 
@@ -37,7 +40,8 @@ data Decision
   deriving (Eq, Show)
 
 -- | @accept config logins now store event@. The logins are the keys that this client has proved
--- (NIP-42). The checks go from cheap to expensive, so the signature comes last.
+-- (NIP-42). The checks go from cheap to expensive, so the signature comes late. Only the check of a repost
+-- comes after it: to read 500 KB of JSON takes longer than the signature, and strangers can use the owner's key.
 accept :: Config -> Set PubKey -> Int64 -> Store -> Event -> Decision
 accept config logins now store event = either id id $ do
   file <- chooseFile config store event
@@ -48,8 +52,11 @@ accept config logins now store event = either id id $ do
     Left (Refuse "invalid: this relay takes at most 1024 strings in the tags of an event from others")
   when (event.kind == loginKind) $
     Left (Refuse "invalid: send a login event with AUTH")
-  when (isProtected && Set.notMember event.author logins) $
-    Left (Refuse "auth-required: only its author may publish this event")
+  when (isProtected event.tags && Set.notMember event.author logins) $
+    Left . Refuse $
+      if Set.null logins
+        then "auth-required: only its author may publish this event"
+        else "restricted: only its author may publish this event"
   when (event.createdAt > now + maxFuture) $
     Left (Refuse "invalid: the time of this event is too far in the future")
   case obstacle event store of
@@ -58,10 +65,19 @@ accept config logins now store event = either id id $ do
     Just Outdated -> Left (Refuse "blocked: a newer version is already stored")
     Nothing -> pure ()
   first Refuse (checkEvent event)
+  when (event.kind `elem` [6, 16] && containsProtected event.content) $
+    Left (Refuse "blocked: this repost contains a protected event")
   pure (if kindClass event.kind == Ephemeral then ForwardOnly else SaveTo file)
-  where
-    -- NIP-70: nobody else may copy an event with the tag ["-"] to a relay.
-    isProtected = any ((== ["-"]) . take 1) event.tags
+
+-- | NIP-70: nobody else may copy an event with the tag @["-"]@ to a relay.
+isProtected :: [[Text]] -> Bool
+isProtected = any ((== ["-"]) . take 1)
+
+-- | A repost can have the other event as JSON in its text. This looks only at the tags,
+-- so the event can have a mistake in another place. It stops normal apps, but not a person who wants to hide
+-- the event: they can write strange JSON, or put the event into a note.
+containsProtected :: Text -> Bool
+containsProtected text = maybe False isProtected (decodeStrictText text >>= parseMaybe (withObject "event" (.: "tags")))
 
 chooseFile :: Config -> Store -> Event -> Either Decision File
 chooseFile config store event
@@ -120,20 +136,19 @@ inboxKinds =
 envelopeKind :: Int
 envelopeKind = 1059
 
--- | A client proves its key with this kind (NIP-42). No other client may ever see it.
-loginKind :: Int
-loginKind = 22242
-
 -- | Everyone may read everything, except the envelopes. Use this for stored and for live events.
 canRead :: Config -> Set PubKey -> Event -> Bool
 canRead config logins event = event.kind /= envelopeKind || Set.member config.owner logins
 
 -- | A request that asks only for envelopes gets this answer when the owner is not logged in.
 -- Any other request gets its events without the envelopes.
+--
+-- Some clients ask for the short-lived envelopes (kind 21059) in the same filter. This relay never has any,
+-- so the answer would be empty, and the client would not know that it must log in.
 refuseRequest :: Config -> Set PubKey -> [Filter] -> Maybe Text
 refuseRequest config logins filters
   | Set.member config.owner logins || null filters || not (all onlyEnvelopes filters) = Nothing
   | Set.null logins = Just "auth-required: only the owner can read direct messages"
   | otherwise = Just "restricted: only the owner can read direct messages"
   where
-    onlyEnvelopes wanted = wanted.kinds == Just (Set.singleton envelopeKind)
+    onlyEnvelopes wanted = fmap (Set.delete 21059) wanted.kinds == Just (Set.singleton envelopeKind)

@@ -2,11 +2,13 @@ module AccessTests (accessTests) where
 
 import Check
 import Data.Aeson
+import Data.ByteString.Lazy qualified as Lazy
 import Data.List (mapAccumL)
 import Data.Maybe (fromMaybe)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as T
 import Nostr.Event
 import People
 import Relay.Access
@@ -57,7 +59,15 @@ writeTests example =
     , refused "auth-required" "a protected event without a login" protected
     , equal "a protected event from its author" (accept relay (Set.singleton (key alice)) now (emptyStore relay) protected) (SaveTo Mine)
     , check "refused: a protected event from somebody else" $
-        "auth-required" `startsRefusal` accept relay (Set.singleton (key bob)) now (emptyStore relay) protected
+        "restricted" `startsRefusal` accept relay (Set.singleton (key bob)) now (emptyStore relay) protected
+    , refused "blocked" "a repost with a protected event" (repost 6 (jsonText protected))
+    , refused "blocked" "a repost of another kind with a protected event" (repost 16 (jsonText protected))
+    , refused "blocked" "also if the protected event is not complete" (repost 6 "{\"tags\":[[\"t\",\"a\"],[\"-\"]]}")
+    , refused "blocked" "also if the owner reposts it" (event alice 6 now [] (jsonText protected))
+    , refused "invalid" "a repost with a wrong ID, before the relay reads the event in it" (repost 6 "") {content = jsonText protected}
+    , equal "a repost with a normal event, without one, and with other text" (map (decide . repost 6) [jsonText note, "", "[1", "[[\"-\"]]"]) $
+        replicate 4 (SaveTo Inbox)
+    , equal "a note can have a protected event in its text" (decide (event bob 1 now [to alice] (jsonText protected))) (SaveTo Inbox)
     ]
   )
   where
@@ -66,6 +76,8 @@ writeTests example =
     note = by alice 1
     reply = toAlice 1
     protected = event alice 1 now [["-"]] ""
+    repost kind = event bob kind now [to alice]
+    jsonText = T.decodeUtf8 . Lazy.toStrict . encode
     withNewId e = e {eventId = computeId e}
     decide = decideWith []
     decideWith stored = accept relay nobody now (foldl (flip save) (emptyStore relay) stored)
@@ -116,6 +128,7 @@ readTests =
     , equal "no envelope for its sender" (search (Set.singleton (key bob)) [[]]) ["reply", "note"]
     , equal "the owner reads everything after the login" (search (Set.singleton (key alice)) [[]]) ["envelope", "reply", "note"]
     , equal "a request for only envelopes needs a login" (answer nobody [["kinds" .= [int 1059]]]) (Just "auth-required")
+    , equal "also together with short-lived envelopes" (answer nobody [["kinds" .= [int 1059, int 21059]]]) (Just "auth-required")
     , equal "another login is not enough" (answer (Set.singleton (key bob)) [["kinds" .= [int 1059]]]) (Just "restricted")
     , equal "the owner's login is enough" (answer (Set.singleton (key alice)) [["kinds" .= [int 1059]]]) Nothing
     , equal "a wider request needs no login" (answer nobody [["kinds" .= [int 1059, int 1]]]) Nothing

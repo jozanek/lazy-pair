@@ -30,6 +30,7 @@ library
     Nostr.Event
     Nostr.Filter
     Nostr.Hex
+    Nostr.Login
     Nostr.Message
     Nostr.Signature
     Relay.Access
@@ -73,6 +74,7 @@ test-suite tests
     EventTests
     FilesTests
     FilterTests
+    LoginTests
     MessageTests
     People
     ServerTests

@@ -18,7 +18,7 @@ infoPage config maxMessage =
     , "description" .= String "A personal relay. It takes everything from its owner, and replies and direct messages to its owner."
     , "pubkey" .= config.owner
     , -- Only what a relay must do. Add a number here when the relay follows the whole NIP.
-      "supported_nips" .= [1, 9, 11 :: Int]
+      "supported_nips" .= [1, 9, 11, 42, 70 :: Int]
     , "software" .= String "https://github.com/jozanek/lazy-pair"
     , "version" .= String CURRENT_PACKAGE_VERSION -- cabal defines this name
     , "limitation"

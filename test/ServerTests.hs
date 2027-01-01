@@ -5,30 +5,35 @@ import Check
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (forConcurrently, mapConcurrently, withAsync)
 import Control.Exception (Handler (..), IOException, bracket, catches, evaluate)
-import Control.Monad (forM_, replicateM, replicateM_)
+import Control.Monad (forM, forM_, replicateM, replicateM_)
 import Data.Aeson
 import Data.Aeson.KeyMap qualified as KeyMap
 import Data.Aeson.Types (Pair)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as B8
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Int (Int64)
 import Data.List (sort)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as T
+import Data.Time.Clock.POSIX (getPOSIXTime)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Network.Socket qualified as Socket
 import Network.Socket.ByteString qualified as Socket
 import Network.WebSockets qualified as WS
 import Nostr.Event
+import Nostr.Login (readRelayUrl)
 import Nostr.Message (RelayMessage (..))
 import People
 import Relay.Config
 import Relay.Hub
 import Relay.Server
 import Relay.Store (emptyStore, save)
+import System.IO (hGetLine)
 import System.Mem (performMajorGC)
+import System.Process (CreateProcess (..), StdStream (..), proc, withCreateProcess)
 import System.Timeout (timeout)
 
 -- | Alice owns the relay.
@@ -38,6 +43,7 @@ serverTests =
     id
     [ group "Live events" [seesLive, seesStored, stopsAfterClose, replacesRequest, twoSubscriptions, endsAfterClosed, keepsOrder]
     , group "Answers" [answersEvents, hidesEnvelopes, survivesBadMessages]
+    , group "The login" [showsEnvelopesToOwner, checksLogin, acceptsOwnUrls, allowsMoreAfterLogin, limitsLogins]
     , group "Limits" [limitsStored, limitsRequests, limitsSize, limitsOthers, limitsAnswers, marksSlowClient, endsSlowConnection]
     , group "Many clients at once" [losesNothing, publishesInTurn]
     , group "Two problems at once" [servesWithoutTerminal]
@@ -125,7 +131,7 @@ endsAfterClosed = withRelay $ \port -> client port $ \reader -> client port $ \w
 keepsOrder :: IO [Test]
 keepsOrder = do
   relay <- relayWith (notes 120)
-  [writer, reader] <- replicateM 2 (connect relay)
+  [writer, reader] <- replicateM 2 (join relay)
   receive relay reader (requestWith "{}" "a")
   first <- nextMessages reader
   receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON note2]))
@@ -171,6 +177,131 @@ hidesEnvelopes = withRelay $ \port -> client port $ \reader -> client port $ \wr
     , check "nobody sees it live" notLive
     , equal "nobody finds it" stored (eose "b")
     , equal "a request for envelopes gets CLOSED" (start refused) ["CLOSED", "c", "auth-required"]
+    ]
+
+-- | Alice, Bob and Carol have the same subscription. Bob logs in too, but only Alice is the owner.
+showsEnvelopesToOwner :: IO [Test]
+showsEnvelopesToOwner = withRelay $ \port ->
+  clientWithChallenge port $ \owner ownersChallenge -> clientWithChallenge port $ \other othersChallenge ->
+    client port $ \unknown -> client port $ \writer -> do
+      _ <- publish writer letter1 >> hear writer
+      before <- forM [owner, other, unknown] $ \c -> request c "live" [[]] >> hear c
+      login <- logIn owner ownersChallenge alice
+      othersLogin <- logIn other othersChallenge bob
+      stored <- request owner "a" [["kinds" .= [int 1059]]] >> replicateM 2 (hear owner)
+      byId <- request other "b" [["ids" .= [idText letter1]]] >> hear other
+      refused <- request other "c" [["kinds" .= [int 1059]]] >> hear other
+      _ <- say owner ["CLOSE", "a"] >> nextIsMarker owner
+      _ <- publish writer letter2 >> hear writer
+      live <- hear owner
+      silent <- mapM nextIsMarker [other, unknown]
+      pure
+        [ equal "without a login, nobody sees the envelope" before (replicate 3 (eose "live"))
+        , equal "each login is accepted" (map (drop 2 . start) [login, othersLogin]) (replicate 2 ["true", ""])
+        , equal "the owner gets the stored envelope" stored [found "a" letter1, eose "a"]
+        , equal "somebody else does not find it by its ID" byId (eose "b")
+        , equal "and a request for envelopes gets CLOSED" (start refused) ["CLOSED", "c", "restricted"]
+        , equal "the owner sees a new envelope live, also in a subscription from before the login" live (found "live" letter2)
+        , equal "nobody else sees it live" silent [True, True]
+        ]
+  where
+    letter1 = event bob 1059 1000 [to alice] "letter 1"
+    letter2 = event bob 1059 1001 [to alice] "letter 2"
+
+-- | A login must be made for this connection. And it counts only there.
+checksLogin :: IO [Test]
+checksLogin = withRelay $ \port ->
+  clientWithChallenge port $ \c1 challenge1 -> clientWithChallenge port $ \c2 challenge2 -> do
+    let envelopes c = request c "a" [["kinds" .= [int 1059]]] >> hear c
+    login <- loginFor alice challenge1
+    stolen <- say c2 ["AUTH", toJSON login] >> hear c2
+    old <- loginWith ownUrl (-700) alice challenge1
+    late <- say c1 ["AUTH", toJSON old] >> hear c1
+    asEvent <- publish c1 login >> hear c1
+    stillClosed <- mapM envelopes [c1, c2]
+    first <- logIn c1 challenge1 alice
+    second <- logIn c1 challenge1 bob
+    both <- (,) <$> envelopes c1 <*> (publish c1 bobsProtected >> hear c1)
+    otherConnection <- envelopes c2
+    again <- client port envelopes
+    pure
+      [ equal "a challenge has 32 characters" (map T.length [challenge1, challenge2]) [32, 32]
+      , -- By chance, 2 of the 32 characters are the same. A counter would change only the last ones.
+        check "two challenges have almost nothing in common" (length (filter (uncurry (/=)) (T.zip challenge1 challenge2)) > 16)
+      , equal "a login for another connection is refused" (drop 2 (start stolen)) ["false", "invalid"]
+      , equal "an old login is refused" (drop 2 (start late)) ["false", "invalid"]
+      , equal "a login does not work as a normal event" (drop 2 (start asEvent)) ["false", "invalid"]
+      , equal "a refused login changes nothing" (map (drop 2 . start) stillClosed) (replicate 2 ["auth-required"])
+      , equal "a client can log in with two keys" (map ((!! 2) . start) [first, second]) ["true", "true"]
+      , equal "and both of them count" both (eose "a", ok bobsProtected True "")
+      , equal "another connection needs its own login" (map (drop 2 . start) [otherConnection, again]) (replicate 2 ["auth-required"])
+      ]
+  where
+    bobsProtected = event bob 1 1000 [to alice, ["-"]] "a protected reply"
+
+-- | The URLs come from the arguments of the real program.
+acceptsOwnUrls :: IO [Test]
+acceptsOwnUrls = do
+  local <- withProgram [] $ \port -> mapM (logsIn port) ["ws://localhost:" <> number port, "ws://127.0.0.1:" <> number port, public]
+  other <- withProgram ["--url", T.unpack public] $ \port -> mapM (logsIn port) [public, "ws://localhost:" <> number port]
+  pure
+    [ equal "without --url, a login must name a local URL" local ["true", "true", "false"]
+    , equal "with --url, it must name that one" other ["true", "false"]
+    ]
+  where
+    public = "wss://relay.example.com"
+    number = T.pack . show
+    logsIn port url = clientWithChallenge port $ \c challenge -> do
+      login <- loginWith url 0 alice challenge
+      say c ["AUTH", toJSON login]
+      (!! 2) . start <$> hear c
+
+-- | Starts the real program with Alice as the owner, and stops it at the end.
+withProgram :: [String] -> (Int -> IO a) -> IO a
+withProgram options use = do
+  port <- bracket (WS.makeListenSocket "127.0.0.1" 0) Socket.close (fmap fromIntegral . Socket.socketPort)
+  let program = (proc "lazy-pair" ([T.unpack (keyText alice), show port] ++ options)) {std_out = CreatePipe, close_fds = True}
+  withCreateProcess program $ \_ output _ _ -> do
+    -- The second line says that the relay listens.
+    started <- timeout 10000000 (mapM (replicateM 2 . hGetLine) output)
+    if isJust started then use port else fail "the relay did not start"
+
+-- | What the login changes for a writer.
+allowsMoreAfterLogin :: IO [Test]
+allowsMoreAfterLogin = withRelay $ \port -> clientWithChallenge port $ \c challenge -> do
+  let answerTo e = publish c e >> hear c
+      protected = event alice 1 1000 [["-"]] "protected"
+      replies = [event bob 1 n [to alice] "reply" | n <- [1 .. 40]]
+  before <- answerTo protected
+  _ <- logIn c challenge alice
+  after <- answerTo protected
+  answers <- mapM answerTo replies
+  pure
+    [ equal "a protected event needs a login" (drop 2 (start before)) ["false", "auth-required"]
+    , equal "after the login, its author can publish it" after (ok protected True "")
+    , equal "the owner can bring more than 30 events from others in a minute" (map ((!! 2) . start) answers) (replicate 40 "true")
+    ]
+
+limitsLogins :: IO [Test]
+limitsLogins = do
+  relay <- relayInMemory
+  c <- connect relay
+  greeting <- nextMessages c
+  challenge <- case greeting of
+    [Challenge text] -> pure text
+    _ -> fail ("the first message is not a challenge: " ++ show greeting)
+  let accepted person = do
+        login <- loginFor person challenge
+        receive relay c (Lazy.toStrict (encode [String "AUTH", toJSON login]))
+        answers <- nextMessages c
+        pure [yes | Answer _ yes _ <- answers]
+  first <- mapM (accepted . someone) [11 .. 30]
+  tooMany <- accepted (someone 31)
+  again <- accepted (someone 11)
+  pure
+    [ equal "20 logins are fine" first (replicate 20 [True])
+    , equal "one more key is refused" tooMany [False]
+    , equal "but a key from before is fine" again [True]
     ]
 
 survivesBadMessages :: IO [Test]
@@ -248,7 +379,7 @@ limitsOthers = withRelay $ \port -> client port $ \c -> do
 limitsAnswers :: IO [Test]
 limitsAnswers = do
   relay <- relayInMemory
-  c <- connect relay
+  c <- join relay
   let ask subId = receive relay c ("[\"REQ\",\"" <> subId <> "\",{}]")
       close subId = receive relay c ("[\"CLOSE\",\"" <> subId <> "\"]")
       isDoneWithin time action = isJust <$> timeout time action
@@ -281,7 +412,7 @@ limitsAnswers = do
 marksSlowClient :: IO [Test]
 marksSlowClient = do
   relay <- relayInMemory
-  [writer, good, slow] <- replicateM 3 (connect relay)
+  [writer, good, slow] <- replicateM 3 (join relay)
   forM_ [good, slow] $ \c -> receive relay c "[\"REQ\",\"a\",{}]"
   let publishAndRead e = do
         receive relay writer (Lazy.toStrict (encode [String "EVENT", toJSON e]))
@@ -343,7 +474,7 @@ showsInfo = withRelay $ \port -> do
     , equal "the headers name its type, and web apps may read it" (filter (`notElem` headers) expectedHeaders) []
     , check "the headers have the right length" (("Content-Length: " <> B8.pack (show (B.length body))) `elem` headers)
     , equal "the page names the owner" (field "pubkey") (Just (String (keyText alice)))
-    , equal "the page names the NIPs" (field "supported_nips") (Just (toJSON [int 1, 9, 11]))
+    , equal "the page names the NIPs" (field "supported_nips") (Just (toJSON [int 1, 9, 11, 42, 70]))
     , equal "the page has the real limits" (field "limitation") (Just limits)
     , equal "the type can be one of many, in big letters" inList (headers, body)
     , equal "a request for a web page gets no answer" other ([], "")
@@ -458,7 +589,7 @@ holdsFewLiveEvents = do
   serving relay $ \port -> client port $ \slow -> do
     forM_ [1 .. 200 :: Int] $ \n -> request slow (T.pack (show n)) [[]] >> hear slow
     before <- calmBytes
-    writer <- connect relay
+    writer <- join relay
     receive relay writer bytes
     most <- mostBytes (before + limit)
     first <- hear slow
@@ -496,7 +627,7 @@ holdsFewFilters = withRelay $ \port -> client port $ \c -> do
 forgetsOldFilters :: IO [Test]
 forgetsOldFilters = do
   relay <- relayInMemory
-  [writer, slow] <- replicateM 2 (connect relay)
+  [writer, slow] <- replicateM 2 (join relay)
   receive relay slow (requestWith "{}" "a")
   before <- calmBytes
   receive relay slow (requestWith (manyTags 30000) "b")
@@ -513,22 +644,22 @@ forgetsOldFilters = do
 forgetsWrongMessages :: IO [Test]
 forgetsWrongMessages = do
   relay <- relayInMemory
-  slow <- connect relay
+  slow <- join relay
   before <- calmBytes
-  forM_ [1 .. 10 :: Int] $ \_ -> forM_ [lists, count, name, wrongId, tooBig] (receive relay slow)
+  forM_ [1 .. 10 :: Int] $ \_ -> forM_ [lists, count, name, wrongId "EVENT", wrongId "AUTH", tooBig] (receive relay slow)
   after <- liveBytes
-  answers <- replicateM 50 (nextMessages slow)
+  answers <- replicateM 60 (nextMessages slow)
   pure
-    [ lessThan "50 answers to big wrong messages need less than 1 MB" 1000000 (after - before)
+    [ lessThan "60 answers to big wrong messages need less than 1 MB" 1000000 (after - before)
     , equal "20 of them are a NOTICE" (length [() | [Notice _] <- answers]) 20
-    , equal "10 of them refuse an event" (length [() | [Answer _ False _] <- answers]) 10
+    , equal "20 of them refuse an event or a login" (length [() | [Answer _ False _] <- answers]) 20
     , equal "a request with a very long name still gets CLOSED" (length [() | [Closed "a" _] <- answers]) 10
     , equal "a request with too big filters too" (length [() | [Closed "b" _] <- answers]) 10
     ]
   where
-    wrongId =
+    wrongId message =
       B.concat
-        [ "[\"EVENT\",{\"id\":\"" <> B8.replicate 64 '0' <> "\",\"pubkey\":\"" <> B8.replicate 64 '1'
+        [ "[\"" <> message <> "\",{\"id\":\"" <> B8.replicate 64 '0' <> "\",\"pubkey\":\"" <> B8.replicate 64 '1'
         , "\",\"created_at\":1,\"kind\":1,\"content\":\"\",\"sig\":\"" <> B8.replicate 128 '2'
         , "\",\"tags\":[" <> B.intercalate "," (replicate 50000 "[\"p\"]") <> "]}]"
         ]
@@ -596,7 +727,11 @@ relayInMemory = relayWith []
 relayWith :: [Event] -> IO Relay
 relayWith events = newRelay config (\_ _ _ -> pure ()) $! foldl' (flip save) (emptyStore config) events
   where
-    config = newConfig (key alice)
+    config = (newConfig (key alice)) {urls = mapMaybe readRelayUrl [ownUrl]}
+
+-- | The relay in the tests uses a free port, so its real URL is not known before.
+ownUrl :: Text
+ownUrl = "ws://relay.test"
 
 withRelay :: (Int -> IO a) -> IO a
 withRelay use = relayInMemory >>= (`serving` use)
@@ -608,7 +743,36 @@ serving relay use =
     withAsync (serve relay listening) $ \_ -> use (fromIntegral port)
 
 client :: Int -> (WS.Connection -> IO a) -> IO a
-client port = WS.runClient "127.0.0.1" port "/"
+client port use = clientWithChallenge port (\c _ -> use c)
+
+-- | The first message of the relay is always the challenge for the login.
+clientWithChallenge :: Int -> (WS.Connection -> Text -> IO a) -> IO a
+clientWithChallenge port use = WS.runClient "127.0.0.1" port "/" $ \c -> do
+  message <- hear c
+  case fromJSON message of
+    Success ["AUTH", challenge] -> use c challenge
+    _ -> fail ("the first message is not a challenge: " ++ show message)
+
+-- | The same without a network.
+join :: Relay -> IO Client
+join relay = connect relay >>= \c -> c <$ nextMessages c
+
+-- | The event that proves the key of this person.
+loginFor :: Person -> Text -> IO Event
+loginFor = loginWith ownUrl 0
+
+-- | @loginWith url seconds person challenge@. The time of the event is this many seconds after now.
+loginWith :: Text -> Int64 -> Person -> Text -> IO Event
+loginWith url seconds person challenge = do
+  now <- floor <$> getPOSIXTime
+  pure (event person 22242 (now + seconds) [["relay", url], ["challenge", challenge]] "")
+
+-- | Logs in and returns the answer.
+logIn :: WS.Connection -> Text -> Person -> IO Value
+logIn c challenge person = do
+  login <- loginFor person challenge
+  say c ["AUTH", toJSON login]
+  hear c
 
 tcp :: Int -> IO Socket.Socket
 tcp port = do
