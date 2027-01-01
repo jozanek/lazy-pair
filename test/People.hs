@@ -5,6 +5,7 @@ module People
   , alice
   , bob
   , carol
+  , someone
   , key
   , keyText
   , idText
@@ -40,6 +41,10 @@ alice, bob, carol :: Person
 alice = Person (B.replicate 31 0 <> B.singleton 1)
 bob = Person (B.replicate 31 0 <> B.singleton 2)
 carol = Person (B.replicate 31 0 <> B.singleton 3)
+
+-- | For tests that need many people. The number must be more than 3, because the first three have names.
+someone :: Word8 -> Person
+someone number = Person (B.replicate 31 0 <> B.singleton number)
 
 data Context
 data KeyPair

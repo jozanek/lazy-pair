@@ -11,12 +11,12 @@ Your relay, your rules:
 
 It runs, but only on your own computer. With `--data FOLDER`, it keeps your events in files. The [issues](https://github.com/jozanek/lazy-pair/issues) show what comes next.
 
-It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no login and no limit for the number of connections.
+It is a hobby project to learn Nostr. Do not put it on the internet yet: it has no limit for the number of connections.
 
 ## Run
 
 ```sh
-cabal run exe:lazy-pair -- OWNER_KEY [PORT] [--data FOLDER]
+cabal run exe:lazy-pair -- OWNER_KEY [PORT] [--data FOLDER] [--url URL]
 ```
 
 `OWNER_KEY` is your public key, 64 hex characters. `PORT` is 8080 if you leave it out. The relay listens only on `127.0.0.1`, so other computers cannot connect.
@@ -28,6 +28,16 @@ cabal run exe:lazy-pair -- OWNER_KEY --data ~/lazy-pair-data
 ```
 
 Use a folder outside of this repository. The files have messages from other people, and these must not get into a commit.
+
+## Login
+
+Everyone can read everything, except the direct messages (kind 1059). To read them, your app must log in with your key (NIP-42). The relay sends a random text to each new connection, and the app signs it. The login counts until the connection ends.
+
+- **`--url URL`:** the app also signs the URL of the relay, and the relay accepts only its own. Without this check, another relay could use your login here. Without `--url`, only `ws://localhost:PORT` and `ws://127.0.0.1:PORT` are right. If your apps use another URL, give that one, for example `--url wss://relay.example.com`. Then the local ones do not work any more for a login.
+- **Without a login**, a request that asks only for direct messages gets an error. A wider request, for example for everything, gets no error, only an answer without the direct messages.
+- **After the login**, new direct messages also come to subscriptions from before. For the stored ones, the app must ask again.
+- **Other people** can log in too, but they do not see the direct messages. They need it only to publish their own protected events.
+- **Protected events** have the tag `["-"]` (NIP-70). The relay takes them only from their author, after a login. It refuses a repost that contains one, also from you.
 
 ## Files
 
@@ -80,23 +90,33 @@ nak event --sec 02 -c 'spam' ws://localhost:8080
 
 The first note appears in the second terminal. The relay refuses the second one.
 
+Now send a direct message as the stranger. It is not encrypted here, it only has the right kind. Then read it as the owner:
+
+```sh
+nak event --sec 02 -k 1059 -p 79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 -c 'secret' ws://localhost:8080
+nak req --sec 01 --auth -k 1059 ws://localhost:8080
+```
+
+With `--sec 02`, the last command gets no message.
+
 ## Code
 
 | Module | What it does |
 | --- | --- |
 | `Nostr.Event` | The event: JSON, ID, check, kinds, tags |
 | `Nostr.Filter` | The filter: which events a client asks for |
+| `Nostr.Login` | The login: the random text, its check, the URL of the relay |
 | `Nostr.Message` | The messages between client and relay |
 | `Nostr.Signature` | The signature check, done by the C library libsecp256k1 |
 | `Nostr.Hex` | Lowercase hex text |
-| `Relay.Config` | The owner's key and the size of the inbox |
+| `Relay.Config` | The owner's key, the URLs of the relay and the size of the inbox |
 | `Relay.Store` | All events in memory: search, newer versions, deletions, the limit of the inbox |
 | `Relay.Access` | Who may write, how much, and who may read |
 | `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
 | `Relay.Server` | The network: WebSocket connections |
 
-The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Relay.Hub` keeps the state in STM.
+The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. Only the random text of the login is not. `Relay.Hub` keeps the state in STM.
 
 ## Limits
 
@@ -104,6 +124,7 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. `Re
 | --- | --- |
 | Size of one message | 512 KiB, a bigger one ends the connection |
 | Subscriptions for each connection | 200 |
+| Keys that log in on one connection | 20 |
 | Filters in one request | 100 |
 | All filters of one connection together | 4 MB of memory. An ID or a key counts as 100 bytes, so 40,000 of them fit |
 | Stored events for each filter | 500 |
@@ -120,7 +141,7 @@ These limits are only for events from others:
 | All stored events together | 90 MB, then the oldest arrivals go |
 | Deletion requests | They count only for events of the same author that are here |
 
-The relay has no login yet, so it cannot know which connection is yours. If you copy replies from another relay to this one, the limit of 30 in a minute counts for you too.
+If you copy replies from another relay to this one, log in first. Then the limit of 30 in a minute does not count for your connection.
 
 ## Test
 

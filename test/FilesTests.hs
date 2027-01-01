@@ -103,7 +103,7 @@ sameAfterRestart folder = do
     life = [profile1, note, reply, mistake, profile2, badReply, bobsRequest, letter1, typing, letter2, request1, request2]
     -- Sends some requests, and then all events a second time. So a deleted event has the chance to come back.
     answers relay = do
-      reader <- connect relay
+      reader <- join relay
       found <- forM requests $ \wanted -> ask relay reader (toJSON ([String "REQ", "a"] ++ wanted))
       again <- mapM (publish relay) life
       foundLater <- ask relay reader (toJSON [String "REQ", "a", object []])
@@ -277,7 +277,7 @@ finishesForLeavingClient _ = do
   saving <- newEmptyMVar
   relay <- newRelay config (\_ _ _ -> putMVar saving () >> uninterruptibleMask_ (threadDelay 50000)) (emptyStore config)
   withAsync (publish relay note) $ \client -> takeMVar saving >> cancel client
-  reader <- connect relay
+  reader <- join relay
   stored <- ask relay reader (toJSON [String "REQ", "a", object []])
   pure [equal "an event in the file is also in memory when its client leaves" stored [Found "a" note, EndOfStored "a"]]
   where
@@ -289,7 +289,7 @@ survivesFailure _ = do
   isFull <- newIORef True
   let keep _ _ _ = readIORef isFull >>= \full -> when full (ioError (userError "a test, not a real problem"))
   relay <- newRelay config keep (emptyStore config)
-  reader <- connect relay
+  reader <- join relay
   _ <- ask relay reader (toJSON [String "REQ", "live", object []])
   refused <- publish relay note
   nothing <- ask relay reader (toJSON [String "REQ", "a", object []])
@@ -545,7 +545,7 @@ modeOf path = (.&. 0o777) . fileMode <$> getFileStatus path
 -- | The IDs of all stored events, newest first.
 everything :: Relay -> IO [Text]
 everything relay = do
-  reader <- connect relay
+  reader <- join relay
   messages <- ask relay reader (toJSON [String "REQ", "a", object []])
   pure [idText e | Found _ e <- messages]
 
@@ -586,8 +586,12 @@ ask relay client message = receive relay client (Lazy.toStrict (encode message))
 hear :: Client -> IO [RelayMessage]
 hear client = fromMaybe [Notice "no message came"] <$> timeout 5000000 (nextMessages client)
 
+-- | A new client that has already read the challenge for the login.
+join :: Relay -> IO Client
+join relay = connect relay >>= \client -> client <$ nextMessages client
+
 publish :: Relay -> Event -> IO [RelayMessage]
-publish relay e = connect relay >>= \client -> ask relay client (toJSON [String "EVENT", toJSON e])
+publish relay e = join relay >>= \client -> ask relay client (toJSON [String "EVENT", toJSON e])
 
 -- | After these two events, the next start has something to remove.
 mistakeAndRequest :: [Event]

@@ -8,6 +8,7 @@ import Data.ByteString.Char8 qualified as B8
 import EventTests (eventTests, exampleTests)
 import FilesTests (filesTests)
 import FilterTests (filterTests)
+import LoginTests (loginTests)
 import MessageTests (messageTests)
 import Nostr.Signature (selfTest)
 import ServerTests (memoryTests, serverTests)
@@ -25,6 +26,7 @@ main = do
   runTests $
     map exampleTests examples
       ++ [eventTests, filterTests, messageTests]
+      ++ loginTests
       ++ storeTests
       ++ accessTests envelope
       ++ files
