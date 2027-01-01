@@ -99,6 +99,14 @@ nak req --sec 01 --auth -k 1059 ws://localhost:8080
 
 With `--sec 02`, the last command gets no message.
 
+The info page (NIP-11) shows the owner's public key, the supported NIPs and the limits:
+
+```sh
+nak relay ws://localhost:8080
+```
+
+NIP-11 has no field for the smaller limits for others, so they are only in this file (see below).
+
 ## Code
 
 | Module | What it does |
@@ -114,7 +122,8 @@ With `--sec 02`, the last command gets no message.
 | `Relay.Access` | Who may write, how much, and who may read |
 | `Relay.Files` | The files: save, load, repair, clean |
 | `Relay.Hub` | The running relay without its network: clients, subscriptions, live events |
-| `Relay.Server` | The network: WebSocket connections |
+| `Relay.Info` | The info page |
+| `Relay.Server` | The network: WebSocket connections, and the answer with the info page |
 
 The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. Only the random text of the login is not. `Relay.Hub` keeps the state in STM.
 

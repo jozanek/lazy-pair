@@ -1,8 +1,10 @@
 -- | The running relay without its network: the store, the clients, and what each client asked for.
 module Relay.Hub
-  ( Relay
+  ( Relay (config)
   , newRelay
   , newRelayWith
+  , maxSubscriptions
+  , maxStored
   , Client
   , connect
   , disconnect

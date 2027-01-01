@@ -1,6 +1,7 @@
 -- | The messages between a client and the relay (NIP-01). Each one is a JSON array.
 module Nostr.Message
   ( SubId
+  , maxSubIdLength
   , ClientMessage (..)
   , RelayMessage (..)
   , readMessage
@@ -19,6 +20,10 @@ import Nostr.Filter
 
 -- | The client chooses this name for a subscription.
 type SubId = Text
+
+-- | In characters, not in bytes.
+maxSubIdLength :: Int
+maxSubIdLength = 64
 
 data ClientMessage
   = Publish Event
@@ -55,7 +60,7 @@ readMessage bytes = case decodeStrict bytes of
   Just [String "AUTH", value] ->
     first (refuseEvent value) (LogIn <$> parseEither parseJSON value)
   Just (String "REQ" : String subId : filters)
-    | T.null subId || T.length subId > 64 -> Left (Notice "invalid: a subscription ID needs 1 to 64 characters")
+    | T.null subId || T.length subId > maxSubIdLength -> Left (Notice "invalid: a subscription ID needs 1 to 64 characters")
     | null filters -> Left (Closed subId "invalid: a request needs at least one filter")
     | otherwise -> first (Closed subId . invalid) (Subscribe subId <$> traverse (parseEither parseJSON) filters)
   Just [String "CLOSE", String subId] -> Right (Unsubscribe subId)

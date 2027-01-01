@@ -37,6 +37,7 @@ library
     Relay.Config
     Relay.Files
     Relay.Hub
+    Relay.Info
     Relay.Server
     Relay.Store
   build-depends:
