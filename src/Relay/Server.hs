@@ -130,9 +130,10 @@ readPending stream bytes = do
   pending <- WS.makePendingConnectionFromStream onlyRequest options
   pure pending {WS.pendingStream = stream}
 
--- | Behind a proxy, all connections come from this computer. The proxy writes the real address into a header.
+-- | Behind a proxy, all connections come from this computer. The proxy must write the real address into a header.
 -- A client can send this header too, and then the proxy adds the real address at the end. So only the last one counts.
--- The relay can trust it, because nobody else can connect from outside, see 'listenOn'.
+-- Nobody can connect from outside without the proxy, see 'listenOn'. But the relay cannot see if the proxy wrote the
+-- header. If the proxy only passes it on, a client can invent an address.
 findSource :: Socket.SockAddr -> WS.Headers -> IO Source
 findSource peer headers = do
   forwarded <- case [value | ("X-Forwarded-For", value) <- headers] of
