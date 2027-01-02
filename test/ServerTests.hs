@@ -68,7 +68,7 @@ serverTests =
 
 -- | These tests look at the memory of the whole program, so nothing else may run at the same time.
 memoryTests :: IO (String, [Test])
-memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewLiveEvents, holdsFewFilters, forgetsOldFilters, forgetsWrongMessages]
+memoryTests = (,) "Memory for one client" . concat <$> sequence [holdsFewAnswers, holdsFewLiveEvents, holdsFewFilters, forgetsFinishedAnswers, forgetsOldFilters, forgetsWrongMessages]
 
 -- * The scenarios
 
@@ -823,6 +823,14 @@ holdsFewFilters = withRelay $ \port -> client port $ \c -> do
     , equal "a client can still replace one of them" replaced (eose "21")
     , equal "after CLOSE, there is room for another one" afterClose (eose "71")
     ]
+
+-- | The relay waits 10 minutes for each answer. But when the client has taken it, nothing of it may stay in memory.
+forgetsFinishedAnswers :: IO [Test]
+forgetsFinishedAnswers = withRelay $ \port -> client port $ \c -> do
+  before <- calmBytes
+  replicateM_ 20000 (request c "a" [[]] >> hear c)
+  after <- liveBytes
+  pure [lessThan "20000 finished answers hold less than 0.5 MB" 500000 (after - before)]
 
 -- | Without a network, so that the live event waits for sure.
 forgetsOldFilters :: IO [Test]

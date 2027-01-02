@@ -17,7 +17,7 @@ module Relay.Hub
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (Exception (..), IOException, evaluate, mask_, try)
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (for_)
@@ -40,6 +40,7 @@ import Relay.Config
 import Relay.Store
 import System.IO (hPutStrLn, stderr)
 import System.IO.Error (isFullError)
+import System.Timeout (timeout)
 
 data Relay = Relay
   { config :: !Config
@@ -182,9 +183,9 @@ waitUntilTooSlow :: Double -> Client -> IO ()
 waitUntilTooSlow seconds client = do
   start <- atomically ((Nothing <$ isFull) `orElse` (Just <$> anAnswerWaits))
   for_ start $ \before -> do
-    timer <- registerDelay (round (seconds * 1000000))
-    inTime <- atomically $ (False <$ isFull) `orElse` (True <$ oneMoreThan before) `orElse` (False <$ (readTVar timer >>= check))
-    if inTime then waitUntilTooSlow seconds client else pure ()
+    -- Not 'registerDelay', because its timer stays in memory for the whole time, also when the answer is finished.
+    inTime <- timeout (round (seconds * 1000000)) (atomically ((False <$ isFull) `orElse` (True <$ oneMoreThan before)))
+    when (inTime == Just True) (waitUntilTooSlow seconds client)
   where
     isFull = readTVar client.tooSlow >>= check
     anAnswerWaits = (readTVar client.waitingAnswers >>= check . (> 0)) >> readTVar client.finishedAnswers

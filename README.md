@@ -145,7 +145,7 @@ The rules in `Nostr.*`, `Relay.Store` and `Relay.Access` are pure functions. Onl
 | Size of the first request | 16 KiB |
 | Parts of one message | 1000, and the last one |
 
-A **source** is one IPv4 address, or one IPv6 network (/64). If the relay runs behind a proxy on the same computer, the proxy must write the address of the client at the end of the header `X-Forwarded-For`. Without this header, all clients of the proxy count as one source.
+A **source** is one IPv4 address, or one IPv6 network (/64). If the relay runs behind a proxy on the same computer, the proxy must write the address of the client at the end of the header `X-Forwarded-For`. If the proxy does not do this, strangers can avoid the limits: they send the header themselves, with a new address for each connection. Without any header, all clients of the proxy count as one source.
 
 The relay ends a connection when it waits too long for the client:
 
